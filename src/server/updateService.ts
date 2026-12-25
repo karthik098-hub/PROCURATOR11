@@ -8,9 +8,8 @@ import {
   DEFAULT_GITHUB_REPO,
 } from '../shared/version';
 import {
-  buildCompleteBackupArchive,
-  verifyBackupArchive,
-  writeBackupToFile,
+  createVerifiedBackupFile,
+  verifyBackupFileOnDisk,
 } from './backupService';
 import { nowIso, type ProcuratorDatabase, resolveSafeManagedPath } from './db';
 
@@ -161,7 +160,14 @@ export async function checkForGitHubRelease(options: {
       Authorization: `Bearer ${token}`,
     };
 
-    const res = await fetch(endpoint, { headers });
+    const releaseCtrl = new AbortController();
+    const releaseTimer = setTimeout(() => releaseCtrl.abort(), 15_000);
+    let res: Response;
+    try {
+      res = await fetch(endpoint, { headers, signal: releaseCtrl.signal });
+    } finally {
+      clearTimeout(releaseTimer);
+    }
     if (!res.ok) {
       if (res.status === 401 || res.status === 403 || res.status === 404) {
         return {
@@ -244,13 +250,21 @@ export async function checkForGitHubRelease(options: {
       const sumsAsset = release.assets.find((a) => /sha256/i.test(a.name) && a.size < 256 * 1024);
       if (sumsAsset && installerFilename) {
         try {
-          const sumRes = await fetch(sumsAsset.url, {
-            headers: {
-              'User-Agent': 'Procurator-Desktop-Updater',
-              Accept: 'application/octet-stream',
-              Authorization: `Bearer ${token}`,
-            },
-          });
+          const sumCtrl = new AbortController();
+          const sumTimer = setTimeout(() => sumCtrl.abort(), 10_000);
+          let sumRes: Response;
+          try {
+            sumRes = await fetch(sumsAsset.url, {
+              headers: {
+                'User-Agent': 'Procurator-Desktop-Updater',
+                Accept: 'application/octet-stream',
+                Authorization: `Bearer ${token}`,
+              },
+              signal: sumCtrl.signal,
+            });
+          } finally {
+            clearTimeout(sumTimer);
+          }
           if (sumRes.ok) {
             const sumText = await sumRes.text();
             for (const line of sumText.split(/\r?\n/)) {
@@ -351,7 +365,14 @@ export async function downloadReleaseInstaller(
       headers.Authorization = `Bearer ${options.githubToken.trim()}`;
     }
 
-    const res = await fetch(parsedUrl.toString(), { headers, redirect: 'follow' });
+    const connectCtrl = new AbortController();
+    const connectTimer = setTimeout(() => connectCtrl.abort(), 30_000);
+    let res: Response;
+    try {
+      res = await fetch(parsedUrl.toString(), { headers, redirect: 'follow', signal: connectCtrl.signal });
+    } finally {
+      clearTimeout(connectTimer);
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} while downloading ${safeName}`);
     }
@@ -502,11 +523,9 @@ export function createPreUpdateRecoveryBackup(dbStore: ProcuratorDatabase): {
   verified: boolean;
   schemaVersion: number;
 } {
-  const archive = buildCompleteBackupArchive(dbStore, 'full');
-  const record = writeBackupToFile(dbStore, archive, 'pre-update-safety');
+  const record = createVerifiedBackupFile(dbStore, 'full', 'pre-update-safety');
 
-  const raw = JSON.parse(fs.readFileSync(record.filePath, 'utf-8'));
-  const verification = verifyBackupArchive(raw);
+  const verification = verifyBackupFileOnDisk(record.filePath);
   if (!verification.valid) {
     throw new Error(`PRE_UPDATE_BACKUP_FAILED_VERIFICATION: ${verification.errors.join('; ')}`);
   }

@@ -368,11 +368,12 @@ import { loadAuthoritativeAnalyticsDashboard, mapAnalyticsTargetRow, mapSnapshot
 import { createMcpRouters } from './mcpRoutes';
 import { APP_BUILD_DATE, APP_CHANNEL, APP_NAME, APP_VERSION } from '../shared/version';
 import {
-  buildCompleteBackupArchive,
+  createVerifiedBackupFile,
   listBackupArchives,
   restoreBackupArchive,
+  restoreBackupFileOnDisk,
   verifyBackupArchive,
-  writeBackupToFile,
+  verifyBackupFileOnDisk,
   type AnyBackupArchive,
 } from './backupService';
 import { createAppLockGuard, mountSecurityRoutes } from './securityRoutes';
@@ -11989,8 +11990,7 @@ export function createApiRouter(
     }
 
     // Back up before modifying any persisted note row
-    const backupArchive = buildCompleteBackupArchive(store, 'full');
-    const savedBackup = writeBackupToFile(store, backupArchive, 'pre-note-repair');
+    const savedBackup = createVerifiedBackupFile(store, 'full', 'pre-note-repair');
     const ts = nowIso();
 
     db.exec('BEGIN;');
@@ -13795,18 +13795,16 @@ export function createApiRouter(
         : req.body?.kind === 'data-only'
         ? 'data-only'
         : 'full';
-    const archive = buildCompleteBackupArchive(store, kind);
-    const written = writeBackupToFile(store, archive, 'procurator');
+    const created = createVerifiedBackupFile(store, kind, 'procurator');
     res.status(201).json({
-      filename: written.filename,
-      manifest: archive.manifest,
-      sizeBytes: written.sizeBytes,
+      filename: created.filename,
+      manifest: created.manifest,
+      sizeBytes: created.sizeBytes,
     });
   });
 
   router.post('/backups/verify', (req: Request, res: Response) => {
     try {
-      let parsed: unknown;
       if (req.body?.filename) {
         const safeName = path.basename(String(req.body.filename));
         const full = resolveSafeManagedPath(store.paths.backupsDir, safeName);
@@ -13814,11 +13812,11 @@ export function createApiRouter(
           res.status(404).json({ error: 'NOT_FOUND', message: 'Backup file not found' });
           return;
         }
-        parsed = JSON.parse(fs.readFileSync(full, 'utf-8'));
-      } else {
-        parsed = req.body?.archive;
+        const verification = verifyBackupFileOnDisk(full);
+        res.json(verification);
+        return;
       }
-      const verification = verifyBackupArchive(parsed);
+      const verification = verifyBackupArchive(req.body?.archive);
       res.json(verification);
     } catch (err) {
       res.status(400).json({
@@ -13846,7 +13844,7 @@ export function createApiRouter(
 
   router.post('/backups/restore', (req: Request, res: Response) => {
     try {
-      let archive: AnyBackupArchive | undefined;
+      let result: ReturnType<typeof restoreBackupArchive>;
       if (req.body?.filename) {
         const safeName = path.basename(String(req.body.filename));
         const full = resolveSafeManagedPath(store.paths.backupsDir, safeName);
@@ -13854,17 +13852,13 @@ export function createApiRouter(
           res.status(404).json({ error: 'NOT_FOUND', message: 'Backup file not found' });
           return;
         }
-        archive = JSON.parse(fs.readFileSync(full, 'utf-8')) as AnyBackupArchive;
+        result = restoreBackupFileOnDisk(store, full);
       } else if (req.body?.archive) {
-        archive = req.body.archive as AnyBackupArchive;
-      }
-
-      if (!archive) {
+        result = restoreBackupArchive(store, req.body.archive as AnyBackupArchive);
+      } else {
         res.status(400).json({ error: 'VALIDATION', message: 'No backup archive provided' });
         return;
       }
-
-      const result = restoreBackupArchive(store, archive);
       searchIndexDirty = true;
       // Always lock vault after restore so user explicitly unlocks restored key envelopes
       security.lockVault();

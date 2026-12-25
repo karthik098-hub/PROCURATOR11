@@ -515,6 +515,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const broadcastRef = useRef<BroadcastChannel | null>(null);
   const syncBroadcastRef = useRef<BroadcastChannel | null>(null);
   const workspaceLoadedRef = useRef(false);
+  const mcpRevisionInFlightRef = useRef(false);
   const pendingProtocolActivationRef = useRef<ProtocolActivationPayload | null>(null);
   const offlineReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appLockedRef = useRef(appLocked);
@@ -828,48 +829,57 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     []
   );
 
-  const loadWorkspaceBootstrap = useCallback(async (restoreRoute = true) => {
-    const [data, catList, actCatList, sectionList] = await Promise.all([
-      api.get<{
-        preferences: AppPreferences;
-        themes: ThemeRecord[];
-        favouriteColors: FavouriteColor[];
-        recentColors: RecentColor[];
-        quickAccess: QuickAccessEntry[];
-        importantLinks: ImportantLink[];
-        activeSession: ActiveSession | null;
-        notifications: NotificationItem[];
-        clipboard: ClipboardItem[];
-        activityCategories?: ActivityCategoryRecord[];
-        studySections?: StudySection[];
-        storageStats: StorageStats;
-      }>('/api/bootstrap'),
-      api.get<CategoryRecord[]>('/api/categories?includeArchived=true').catch(() => [] as CategoryRecord[]),
-      api.get<ActivityCategoryRecord[]>('/api/activity-categories?includeArchived=true').catch(() => [] as ActivityCategoryRecord[]),
-      api.get<StudySection[]>('/api/study-hub/sections?includeArchived=true').catch(() => null),
-    ]);
+  const loadWorkspaceBootstrap = useCallback(
+    async (restoreRoute = true, opts?: { signal?: AbortSignal; timeoutMs?: number }) => {
+      const reqOpts = { signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 15_000 };
+      const [data, catList] = await Promise.all([
+        api.get<{
+          preferences: AppPreferences;
+          themes: ThemeRecord[];
+          favouriteColors: FavouriteColor[];
+          recentColors: RecentColor[];
+          quickAccess: QuickAccessEntry[];
+          importantLinks: ImportantLink[];
+          activeSession: ActiveSession | null;
+          notifications: NotificationItem[];
+          clipboard: ClipboardItem[];
+          activityCategories?: ActivityCategoryRecord[];
+          studySections?: StudySection[];
+          storageStats: StorageStats;
+        }>('/api/bootstrap', reqOpts),
+        api.get<CategoryRecord[]>('/api/categories?includeArchived=true', reqOpts).catch(() => [] as CategoryRecord[]),
+      ]);
 
-    const withValidId = <T extends { id?: unknown }>(list: unknown): T[] =>
-      Array.isArray(list)
-        ? list.filter((item): item is T => Boolean(item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' && String((item as { id?: unknown }).id).trim().length > 0))
+      const actCatList = Array.isArray(data.activityCategories)
+        ? data.activityCategories
+        : await api
+            .get<ActivityCategoryRecord[]>('/api/activity-categories?includeArchived=true', reqOpts)
+            .catch(() => [] as ActivityCategoryRecord[]);
+      const sectionList = Array.isArray(data.studySections)
+        ? data.studySections
+        : await api
+            .get<StudySection[]>('/api/study-hub/sections?includeArchived=true', reqOpts)
+            .catch(() => null);
+
+      const withValidId = <T extends { id?: unknown }>(list: unknown): T[] =>
+        Array.isArray(list)
+          ? list.filter((item): item is T => Boolean(item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' && String((item as { id?: unknown }).id).trim().length > 0))
+          : [];
+
+      const validThemes = withValidId<ThemeRecord>(data.themes);
+      const validFavColors = withValidId<FavouriteColor>(data.favouriteColors);
+      const validRecentColors = Array.isArray(data.recentColors)
+        ? data.recentColors.filter((item): item is RecentColor => Boolean(item && typeof item === 'object' && typeof item.hex === 'string'))
         : [];
-
-    const validThemes = withValidId<ThemeRecord>(data.themes);
-    const validFavColors = withValidId<FavouriteColor>(data.favouriteColors);
-    const validRecentColors = Array.isArray(data.recentColors)
-      ? data.recentColors.filter((item): item is RecentColor => Boolean(item && typeof item === 'object' && typeof item.hex === 'string'))
-      : [];
-    const validQuickAccess = Array.isArray(data.quickAccess)
-      ? data.quickAccess.filter((item): item is QuickAccessEntry => Boolean(item && typeof item === 'object' && typeof item.targetKey === 'string'))
-      : [];
-    const validImportantLinks = withValidId<ImportantLink>(data.importantLinks);
-    const validNotifications = withValidId<NotificationItem>(data.notifications);
-    const validClipboard = withValidId<ClipboardItem>(data.clipboard);
-    const validCategories = withValidId<CategoryRecord>(catList);
-    const validActCategories = withValidId<ActivityCategoryRecord>(
-      actCatList.length > 0 ? actCatList : data.activityCategories || []
-    );
-    const validSections = withValidId<StudySection>(sectionList || data.studySections || []);
+      const validQuickAccess = Array.isArray(data.quickAccess)
+        ? data.quickAccess.filter((item): item is QuickAccessEntry => Boolean(item && typeof item === 'object' && typeof item.targetKey === 'string'))
+        : [];
+      const validImportantLinks = withValidId<ImportantLink>(data.importantLinks);
+      const validNotifications = withValidId<NotificationItem>(data.notifications);
+      const validClipboard = withValidId<ClipboardItem>(data.clipboard);
+      const validCategories = withValidId<CategoryRecord>(catList);
+      const validActCategories = withValidId<ActivityCategoryRecord>(actCatList);
+      const validSections = withValidId<StudySection>(sectionList || []);
 
     if (data.preferences && typeof data.preferences === 'object') {
       setPreferences({ ...DEFAULT_PREFERENCES, ...data.preferences });
@@ -1071,7 +1081,21 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         // Stage 3: Load workspace preferences & data ONLY if unlocked (never bypass App Lock!)
         if (!secStatus.appLocked) {
           setStage('LOADING_WORKSPACE', 'Loading preferences...');
-          await loadWorkspaceBootstrap(true);
+          await executeWithStartupRetry<void>(
+            ({ timeoutMs, signal }) => loadWorkspaceBootstrap(true, { timeoutMs, signal }),
+            {
+              totalBudgetMs: STARTUP_TIMEOUT_DEFAULTS.rendererStageBudgetMs,
+              attemptTimeoutsMs: [12000, 14000, 14000],
+              retryDelayMs: 350,
+              signal: startupAbort.signal,
+              onRetry: ({ attempt, maxAttempts }) => {
+                if (!active) return;
+                const msg = `Loading workspace data (retry ${attempt + 1}/${maxAttempts})...`;
+                timeline.push(`[+${Date.now() - startedAt}ms] LOADING_WORKSPACE: ${msg}`);
+                setStartupStatusMessage(msg);
+              },
+            }
+          );
           if (!active) return;
         }
 
@@ -1282,9 +1306,9 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       syncCh.onmessage = (ev) => {
         if (ev.data?.type === 'data-mutated') {
           setDataRevision((n) => n + 1);
-          api.get<ActiveSession | null>('/api/sessions/active').then(setActiveSession).catch(() => {});
-          api.get<ImportantLink[]>('/api/important-links').then(setImportantLinks).catch(() => {});
-          api.get<NotificationItem[]>('/api/notifications').then(setNotifications).catch(() => {});
+          api.get<ActiveSession | null>('/api/sessions/active', { timeoutMs: 10_000 }).then(setActiveSession).catch(() => {});
+          api.get<ImportantLink[]>('/api/important-links', { timeoutMs: 10_000 }).then(setImportantLinks).catch(() => {});
+          api.get<NotificationItem[]>('/api/notifications', { timeoutMs: 10_000 }).then(setNotifications).catch(() => {});
         }
       };
 
@@ -1301,24 +1325,27 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, [clearProtectedWorkspaceState]);
 
   const refreshMcpRevision = useCallback(async () => {
-    if (appLocked || safeMode) return;
+    if (appLocked || safeMode || mcpRevisionInFlightRef.current) return;
+    mcpRevisionInFlightRef.current = true;
     try {
       const res = await api.get<{
         revision: number;
         pendingApprovalsCount: number;
         appLocked: boolean;
-      }>('/api/mcp/revision');
+      }>('/api/mcp/revision', { timeoutMs: 5_000 });
       setMcpPendingApprovalsCount(res.pendingApprovalsCount || 0);
       setMcpRevision(res.revision || 0);
       if (lastMcpRevisionRef.current !== null && res.revision > lastMcpRevisionRef.current) {
         setDataRevision((n) => n + 1);
-        api.get<ActiveSession | null>('/api/sessions/active').then(setActiveSession).catch(() => {});
-        api.get<ImportantLink[]>('/api/important-links').then(setImportantLinks).catch(() => {});
-        api.get<NotificationItem[]>('/api/notifications').then(setNotifications).catch(() => {});
+        api.get<ActiveSession | null>('/api/sessions/active', { timeoutMs: 10_000 }).then(setActiveSession).catch(() => {});
+        api.get<ImportantLink[]>('/api/important-links', { timeoutMs: 10_000 }).then(setImportantLinks).catch(() => {});
+        api.get<NotificationItem[]>('/api/notifications', { timeoutMs: 10_000 }).then(setNotifications).catch(() => {});
       }
       lastMcpRevisionRef.current = res.revision;
     } catch {
       // ignore transient poll errors
+    } finally {
+      mcpRevisionInFlightRef.current = false;
     }
   }, [appLocked, safeMode]);
 

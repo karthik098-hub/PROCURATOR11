@@ -370,13 +370,17 @@ function startBackendServer(port, targetDataDir, attemptToken) {
         try {
           const parsed = JSON.parse(jsonPart);
           if (attemptToken === activeAttemptToken && stateMachine) {
+            const isMig = Boolean(parsed.migrating);
             if (parsed.stage && STARTUP_STAGES[parsed.stage]) {
               stateMachine.transition(parsed.stage, parsed.message);
+              if (isMig) {
+                stateMachine.updateMessage(parsed.message, { migrating: true });
+              }
             } else if (parsed.message) {
-              stateMachine.updateMessage(parsed.message, { migrating: Boolean(parsed.migrating) });
+              stateMachine.updateMessage(parsed.message, { migrating: isMig });
             }
             if (watchdog) {
-              watchdog.heartbeat({ migrating: Boolean(parsed.migrating) });
+              watchdog.heartbeat({ migrating: isMig });
             }
           }
         } catch {
@@ -1560,6 +1564,7 @@ async function runStartupSequence() {
       migrationGraceMs: timeouts.migrationGraceMs,
       getProcessFailure: () => backendProcessFailure,
       isCancelled: () => attemptToken !== activeAttemptToken,
+      isMigrating: () => Boolean(stateMachine && stateMachine.getSnapshot().migrating),
       onProgress: (p) => {
         if (attemptToken !== activeAttemptToken) return;
         stateMachine.updateMessage(p.message, { migrating: Boolean(p.migrating) });

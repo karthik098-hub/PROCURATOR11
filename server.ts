@@ -76,7 +76,11 @@ export async function startServer() {
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
   emitStage('CHECKING_DATABASE', 'Connecting to database...');
-  const store = new ProcuratorDatabase();
+  const store = new ProcuratorDatabase(undefined, {
+    onProgress: (info) => {
+      emitStage('CHECKING_DATABASE', info.message, { migrating: Boolean(info.migrating) });
+    },
+  });
   emitStage('CHECKING_DATABASE', 'Checking database compatibility...', {
     dbInitMs: store.dbInitMs,
     schemaVersion: store.getSchemaVersion(),

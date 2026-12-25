@@ -296,33 +296,44 @@ export class LanSyncService {
        ON CONFLICT(device_id, request_id) DO NOTHING`
     );
 
-    for (const entry of entries || []) {
-      const entryId = String(entry.id || '');
-      const kind = String(entry.kind || 'quick-note');
-      if (!entryId) {
-        continue;
-      }
+    this.db.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const entry of entries || []) {
+        const entryId = String(entry.id || '');
+        const kind = String(entry.kind || 'quick-note');
+        if (!entryId) {
+          continue;
+        }
 
-      const existing = checkInboxStmt.get(entryId) as { id: string; status: string; payload_json: string } | undefined;
-      if (existing) {
-        if (existing.payload_json === JSON.stringify(entry)) {
-          results.push({ id: entryId, status: 'duplicate' });
-        } else {
+        const existing = checkInboxStmt.get(entryId) as { id: string; status: string; payload_json: string } | undefined;
+        if (existing) {
+          if (existing.payload_json === JSON.stringify(entry)) {
+            results.push({ id: entryId, status: 'duplicate' });
+          } else {
+            results.push({ id: entryId, status: 'rejected' });
+          }
+          continue;
+        }
+
+        try {
+          insertInboxStmt.run(entryId, deviceId, kind, JSON.stringify(entry), 'pending', now);
+          results.push({ id: entryId, status: 'accepted' });
+        } catch {
           results.push({ id: entryId, status: 'rejected' });
         }
-        continue;
       }
 
+      insertTombstoneStmt.run(crypto.randomUUID(), deviceId, requestId, now);
+      this.db.db.prepare('UPDATE lan_sync_devices SET last_exchange_at = ? WHERE device_id = ?').run(now, deviceId);
+      this.db.db.exec('COMMIT;');
+    } catch (err) {
       try {
-        insertInboxStmt.run(entryId, deviceId, kind, JSON.stringify(entry), 'pending', now);
-        results.push({ id: entryId, status: 'accepted' });
+        this.db.db.exec('ROLLBACK;');
       } catch {
-        results.push({ id: entryId, status: 'rejected' });
+        // ignore rollback error
       }
+      throw err;
     }
-
-    insertTombstoneStmt.run(crypto.randomUUID(), deviceId, requestId, now);
-    this.db.db.prepare('UPDATE lan_sync_devices SET last_exchange_at = ? WHERE device_id = ?').run(now, deviceId);
 
     const response: { results: Array<{ id: string; status: 'accepted' | 'duplicate' | 'rejected' }>; catalogue?: unknown } = {
       results,

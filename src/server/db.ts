@@ -9,7 +9,7 @@ import { DEFAULT_CATEGORY_SPECS } from '../shared/categoryDefaults';
 import { BUILTIN_THEMES, DEFAULT_PREFERENCES } from '../shared/themes';
 import type { StorageInfo, ThemeRecord } from '../shared/types';
 import { APP_VERSION } from '../shared/version';
-import { buildCompleteBackupArchive, verifyBackupArchive, writeBackupToFile } from './backupService';
+import { createVerifiedBackupFile } from './backupService';
 
 export interface StoragePaths {
   rootDir: string;
@@ -373,16 +373,50 @@ export class ProcuratorDatabase {
   public db: DatabaseSync;
   public paths: StoragePaths;
   public readonly dbInitMs: number;
+  private onProgress?: (info: { migrating?: boolean; message: string }) => void;
 
-  constructor(customRoot?: string, options?: { allowAutoMigrate?: boolean }) {
+  constructor(
+    customRoot?: string,
+    options?: {
+      allowAutoMigrate?: boolean;
+      onProgress?: (info: { migrating?: boolean; message: string }) => void;
+    }
+  ) {
     const initStart = Date.now();
+    this.onProgress = options?.onProgress;
     this.paths = initStoragePaths(customRoot, options);
     this.db = new DatabaseSync(this.paths.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.runMigrations();
     this.ensureStructuralDefaults();
     this.dbInitMs = Math.max(0, Date.now() - initStart);
+  }
+
+  private createPreMigrationBackup(version: number): void {
+    const label = `pre-migration-v${version}`;
+    this.onProgress?.({
+      migrating: true,
+      message: `Creating safety backup before database upgrade v${version}...`,
+    });
+    try {
+      createVerifiedBackupFile(this, 'full', label, (msg) => {
+        this.onProgress?.({ migrating: true, message: msg });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('CRITICAL_MIGRATION_BACKUP_FAILED:')) {
+        throw err;
+      }
+      throw new Error(
+        `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v${version} (${msg}). Aborting migration to protect workspace data.`
+      );
+    }
+    this.onProgress?.({
+      migrating: true,
+      message: `Applying database migration v${version}...`,
+    });
   }
 
   public ping(): boolean {
@@ -2130,14 +2164,7 @@ export class ProcuratorDatabase {
     if (!applied.has(11)) {
       // Safety invariant: before migrating an existing user workspace, create and verify a complete recovery backup.
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v11 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v11');
+        this.createPreMigrationBackup(11);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -2314,14 +2341,7 @@ export class ProcuratorDatabase {
     if (!applied.has(12)) {
       // Safety invariant: before migrating an existing user workspace, create and verify a complete recovery backup.
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v12 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v12');
+        this.createPreMigrationBackup(12);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -2404,14 +2424,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(13)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v13 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v13');
+        this.createPreMigrationBackup(13);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -2479,14 +2492,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(14)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v14 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v14');
+        this.createPreMigrationBackup(14);
       }
 
       const hasRemCol = (col: string) =>
@@ -2532,14 +2538,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(15)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v15 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v15');
+        this.createPreMigrationBackup(15);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -2617,14 +2616,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(16)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v16 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v16');
+        this.createPreMigrationBackup(16);
       }
 
       const addCol16 = (table: string, col: string, def: string) => {
@@ -2750,14 +2742,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(17)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v17 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v17');
+        this.createPreMigrationBackup(17);
       }
 
       const addCol17 = (table: string, col: string, def: string) => {
@@ -2886,14 +2871,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(18)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v18 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v18');
+        this.createPreMigrationBackup(18);
       }
 
       const addCol18 = (table: string, col: string, def: string) => {
@@ -3234,14 +3212,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(19)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v19 (${verification.errors.join('; ')}). Aborting migration to protect workspace data.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v19');
+        this.createPreMigrationBackup(19);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -3359,12 +3330,9 @@ export class ProcuratorDatabase {
     }
 
     if (!applied.has(20)) {
-      const preArchive = buildCompleteBackupArchive(this);
-      const verification = verifyBackupArchive(preArchive);
-      if (!verification.valid) {
-        throw new Error(`CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v20 (${verification.errors.join('; ')}). Aborting migration.`);
+      if (applied.size > 0) {
+        this.createPreMigrationBackup(20);
       }
-      writeBackupToFile(this, preArchive, 'pre-migration-v20');
 
       this.db.exec('BEGIN;');
       try {
@@ -3420,14 +3388,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(21)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v21 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v21');
+        this.createPreMigrationBackup(21);
       }
 
       this.db.exec('BEGIN IMMEDIATE;');
@@ -3525,14 +3486,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(22)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v22 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v22');
+        this.createPreMigrationBackup(22);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {
@@ -3629,14 +3583,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(23)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v23 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v23');
+        this.createPreMigrationBackup(23);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {
@@ -3683,14 +3630,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(24)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v24 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v24');
+        this.createPreMigrationBackup(24);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {
@@ -3721,14 +3661,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(25)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v25 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v25');
+        this.createPreMigrationBackup(25);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {
@@ -3910,14 +3843,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(26)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v26 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v26');
+        this.createPreMigrationBackup(26);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {
@@ -4030,14 +3956,7 @@ export class ProcuratorDatabase {
 
     if (!applied.has(27)) {
       if (applied.size > 0) {
-        const preArchive = buildCompleteBackupArchive(this, 'full');
-        const verification = verifyBackupArchive(preArchive);
-        if (!verification.valid) {
-          throw new Error(
-            `CRITICAL_MIGRATION_BACKUP_FAILED: Pre-migration backup verification failed before v27 (${verification.errors.join('; ')}). Aborting migration.`
-          );
-        }
-        writeBackupToFile(this, preArchive, 'pre-migration-v27');
+        this.createPreMigrationBackup(27);
       }
       this.db.exec('BEGIN IMMEDIATE;');
       try {

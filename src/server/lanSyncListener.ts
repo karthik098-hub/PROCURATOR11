@@ -54,17 +54,46 @@ export class LanSyncListenerManager {
         return;
       }
 
-      let body = '';
-      req.on('data', (chunk) => {
-        body += chunk.toString();
-        if (body.length > 2101248) {
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'PAYLOAD_TOO_LARGE' }));
-          req.destroy();
+      let totalBytes = 0;
+      const chunks: Buffer[] = [];
+      let responded = false;
+
+      const sendJson = (status: number, obj: unknown) => {
+        if (responded || res.writableEnded) return;
+        responded = true;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+
+      req.setTimeout(25_000, () => {
+        sendJson(408, {
+          error: 'DATA_SYNC_TIMEOUT',
+          message: 'LAN data synchronisation request timed out.',
+        });
+        req.destroy();
+      });
+
+      req.on('error', () => {
+        if (!responded && !res.writableEnded) {
+          sendJson(400, { error: 'REQUEST_STREAM_ERROR' });
         }
       });
 
+      req.on('data', (chunk: Buffer | string) => {
+        if (responded) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > 2101248) {
+          sendJson(413, { error: 'PAYLOAD_TOO_LARGE' });
+          req.destroy();
+          return;
+        }
+        chunks.push(buf);
+      });
+
       req.on('end', () => {
+        if (responded || req.destroyed) return;
+        const body = Buffer.concat(chunks).toString('utf-8');
         try {
           const envelope = JSON.parse(body) as {
             version: number;
@@ -75,8 +104,7 @@ export class LanSyncListenerManager {
           };
 
           if (!envelope || !envelope.deviceId) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'INVALID_REQUEST' }));
+            sendJson(400, { error: 'INVALID_REQUEST' });
             return;
           }
 
@@ -85,8 +113,7 @@ export class LanSyncListenerManager {
           ).get(envelope.deviceId) as { device_id: string; pairing_key_hex: string } | undefined;
 
           if (!devRow) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'DEVICE_NOT_PAIRED_OR_REVOKED' }));
+            sendJson(401, { error: 'DEVICE_NOT_PAIRED_OR_REVOKED' });
             return;
           }
 
@@ -98,8 +125,7 @@ export class LanSyncListenerManager {
           };
 
           if (payload.kind !== 'exchange') {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'UNKNOWN_KIND' }));
+            sendJson(400, { error: 'UNKNOWN_KIND' });
             return;
           }
 
@@ -125,28 +151,34 @@ export class LanSyncListenerManager {
             devRow.pairing_key_hex
           );
 
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(encryptedResp));
+          sendJson(200, encryptedResp);
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              error: 'EXCHANGE_PROCESSING_FAILED',
-              message: err instanceof Error ? err.message : String(err),
-            })
-          );
+          sendJson(400, {
+            error: 'EXCHANGE_PROCESSING_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       });
     });
+
+    this.server.requestTimeout = 30_000;
+    this.server.headersTimeout = 15_000;
+    this.server.keepAliveTimeout = 5_000;
 
     this.server.listen(this.currentPort, this.currentInterface, () => {
       this.running = true;
       console.log(`[LanSyncListener] Listening on http://${this.currentInterface}:${this.currentPort}/procurator-sync/v1/exchange`);
     });
 
-    this.server.on('error', (err) => {
-      console.error('[LanSyncListener] Error:', err);
+    this.server.on('error', (err: NodeJS.ErrnoException) => {
       this.running = false;
+      if (err && (err.code === 'EADDRNOTAVAIL' || err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        console.warn(
+          `[LanSyncListener] Unable to bind ${this.currentInterface}:${this.currentPort} (${err.code}); LAN listener idle.`
+        );
+      } else {
+        console.error('[LanSyncListener] Error:', err);
+      }
     });
   }
 

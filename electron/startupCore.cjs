@@ -568,6 +568,7 @@ async function waitForBackendHealth(options) {
   const getProcessFailure = typeof options.getProcessFailure === 'function' ? options.getProcessFailure : () => null;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const isCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false;
+  const isMigrating = typeof options.isMigrating === 'function' ? options.isMigrating : () => false;
 
   const url = `http://${host}:${port}${healthPath}`;
   const startMs = Date.now();
@@ -579,6 +580,10 @@ async function waitForBackendHealth(options) {
       const err = new Error('Startup attempt cancelled');
       err.code = 'STARTUP_CANCELLED';
       throw err;
+    }
+
+    if (isMigrating()) {
+      sawMigrating = true;
     }
 
     const procFailure = getProcessFailure();
@@ -607,6 +612,10 @@ async function waitForBackendHealth(options) {
       lastError = `Server responded with HTTP ${res.statusCode}`;
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (isMigrating()) {
+      sawMigrating = true;
     }
 
     const elapsed = Date.now() - startMs;

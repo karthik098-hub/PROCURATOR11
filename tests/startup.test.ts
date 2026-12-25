@@ -9,6 +9,14 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { ProcuratorDatabase } from '../src/server/db';
+import {
+  buildCompleteBackupArchive,
+  createVerifiedBackupFile,
+  restoreBackupFileStreaming,
+  verifyBackupArchive,
+  verifyBackupFileStreaming,
+  writeBackupToFile,
+} from '../src/server/backupService';
 import { createApiRouter } from '../src/server/routes';
 import {
   createSplashCompletionController,
@@ -656,6 +664,165 @@ async function main() {
         ),
       /cancelled/i
     );
+  });
+
+  // 14. Streaming backup creation, streaming verification, tamper detection & streaming restore (prevents RangeError: Invalid string length)
+  await test('BOOT-14: Streaming backup create, verify, tamper rejection, and full restore handle multi-chunk binary files and 0-byte files', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-stream-bak-'));
+    const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-stream-res-'));
+    let dbA: ProcuratorDatabase | null = null;
+    let dbB: ProcuratorDatabase | null = null;
+    try {
+      dbA = new ProcuratorDatabase(tmpDir, { allowAutoMigrate: false });
+      dbA.db
+        .prepare(
+          `INSERT INTO tasks (id, title, priority, completed, created_at, updated_at) VALUES (?, ?, 'high', 0, datetime('now'), datetime('now'))`
+        )
+        .run('task-stream-1', 'Escaped "quote" \\ slash & math \\(x^2\\)');
+
+      // Multi-chunk binary (> 260 KB, size not divisible by 3 so Base64 crosses multiple chunks + trailing padding)
+      const largeBin = crypto.randomBytes(271_417);
+      const nestedDir = path.join(dbA.paths.filesDir, 'nested', 'notes');
+      fs.mkdirSync(nestedDir, { recursive: true });
+      const largeFilePath = path.join(nestedDir, 'large-lecture.bin');
+      fs.writeFileSync(largeFilePath, largeBin);
+
+      // Zero-byte file edge case
+      const emptyFilePath = path.join(dbA.paths.filesDir, 'empty.txt');
+      fs.writeFileSync(emptyFilePath, Buffer.alloc(0));
+
+      // Startup media file & vault blob
+      fs.writeFileSync(path.join(dbA.paths.startupDir, 'intro.bin'), Buffer.from('STARTUP_VIDEO_BYTES'));
+      fs.writeFileSync(path.join(dbA.paths.vaultBlobsDir, 'vault-note-1.enc'), crypto.randomBytes(1025));
+
+      const created = createVerifiedBackupFile(dbA, 'full', 'stream-test');
+      assert.ok(fs.existsSync(created.filePath), 'Streamed backup file must exist on disk');
+
+      // Both standard JSON parser and streaming parser must validate the streamed archive identically
+      const parsedVerify = verifyBackupArchive(JSON.parse(fs.readFileSync(created.filePath, 'utf8')));
+      assert.equal(parsedVerify.valid, true, `Standard verify failed: ${parsedVerify.errors.join('; ')}`);
+
+      const streamVerify = verifyBackupFileStreaming(created.filePath);
+      assert.equal(streamVerify.valid, true, `Streaming verify failed: ${streamVerify.errors.join('; ')}`);
+      assert.equal(streamVerify.filesCount, 3);
+      assert.equal(streamVerify.blobsCount, 1);
+      assert.equal(streamVerify.tableCount, parsedVerify.tableCount);
+      assert.equal(streamVerify.rowCount, parsedVerify.rowCount);
+
+      // Also verify writeBackupToFile streams cleanly without monolithic stringify
+      const inMemArchive = buildCompleteBackupArchive(dbA, 'full');
+      const written = writeBackupToFile(dbA, inMemArchive, 'stream-write');
+      assert.equal(verifyBackupFileStreaming(written.filePath).valid, true);
+
+      // Tampering a single byte in the archive must fail streaming verification & reject restore
+      const tamperedPath = path.join(tmpDir, 'tampered.procurator');
+      const rawBak = fs.readFileSync(created.filePath, 'utf8').replace('task-stream-1', 'task-stream-X');
+      fs.writeFileSync(tamperedPath, rawBak, 'utf8');
+      const tamperedVer = verifyBackupFileStreaming(tamperedPath);
+      assert.equal(tamperedVer.valid, false);
+      assert.ok(tamperedVer.errors.some((e) => e.includes('checksum mismatch')));
+
+      // Streaming restore into fresh workspace restores DB rows, multi-chunk binary, 0-byte file, startup file, and vault blob
+      dbB = new ProcuratorDatabase(restoreDir, { allowAutoMigrate: false });
+      assert.throws(() => restoreBackupFileStreaming(dbB!, tamperedPath), /RESTORE_VALIDATION_FAILED/);
+
+      const restoreRes = restoreBackupFileStreaming(dbB, created.filePath);
+      assert.equal(restoreRes.success, true);
+      assert.equal(restoreRes.restored, true);
+      assert.equal(restoreRes.restoredFilesCount, 3);
+      assert.equal(restoreRes.restoredBlobsCount, 1);
+      assert.ok(restoreRes.safetyBackupFilename.startsWith('pre-restore-safety-'));
+
+      const restoredTask = dbB.db.prepare('SELECT title FROM tasks WHERE id = ?').get('task-stream-1') as
+        | { title: string }
+        | undefined;
+      assert.equal(restoredTask?.title, 'Escaped "quote" \\ slash & math \\(x^2\\)');
+
+      const restoredLargeBin = fs.readFileSync(path.join(dbB.paths.filesDir, 'nested', 'notes', 'large-lecture.bin'));
+      assert.equal(Buffer.compare(restoredLargeBin, largeBin), 0, 'Multi-chunk binary file must restore byte-for-byte');
+      assert.equal(fs.readFileSync(path.join(dbB.paths.filesDir, 'empty.txt')).length, 0);
+      assert.equal(fs.readFileSync(path.join(dbB.paths.startupDir, 'intro.bin')).toString('utf8'), 'STARTUP_VIDEO_BYTES');
+    } finally {
+      try {
+        dbA?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        dbB?.close();
+      } catch {
+        // ignore
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(restoreDir, { recursive: true, force: true });
+    }
+  });
+
+  // 15. Pre-health migration grace period + v26 -> v27 migration emits migrating: true heartbeats
+  await test('BOOT-15: waitForBackendHealth extends timeout when isMigrating() is active during DB upgrade (v26 -> v27)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-mig-grace-'));
+    let db: ProcuratorDatabase | null = null;
+    try {
+      // Create a workspace and roll back schema_migrations to v26 so opening triggers v27 migration
+      db = new ProcuratorDatabase(tmpDir, { allowAutoMigrate: false });
+      fs.writeFileSync(path.join(db.paths.filesDir, 'sample.bin'), crypto.randomBytes(8192));
+      db.db.prepare('DELETE FROM schema_migrations WHERE version >= 27').run();
+      assert.equal(db.getSchemaVersion(), 26);
+      db.close();
+      db = null;
+
+      const progressEvents: Array<{ migrating?: boolean; message: string }> = [];
+      db = new ProcuratorDatabase(tmpDir, {
+        onProgress: (info) => progressEvents.push(info),
+      });
+      assert.equal(db.getSchemaVersion() >= 27, true, 'DB should upgrade from v26 to >= v27');
+      assert.ok(
+        progressEvents.some((e) => e.migrating === true),
+        'Migration must emit migrating: true progress heartbeats before server listen'
+      );
+      const v27Backups = fs
+        .readdirSync(db.paths.backupsDir)
+        .filter((f) => f.startsWith('pre-migration-v27-') && f.endsWith('.procurator'));
+      assert.equal(v27Backups.length, 1, 'v26 -> v27 upgrade must create a verified pre-migration-v27 backup');
+      assert.equal(
+        verifyBackupFileStreaming(path.join(db.paths.backupsDir, v27Backups[0])).valid,
+        true,
+        'pre-migration-v27 backup must pass streaming SHA-256 verification'
+      );
+      db.close();
+      db = null;
+
+      // Verify waitForBackendHealth respects isMigrating() even when backend port is not listening yet
+      const server = http.createServer((_req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ ok: true, ready: true, dbConnected: true }));
+      });
+      const chosenPort = await startupCore.findAvailablePort(0);
+      setTimeout(() => {
+        server.listen(chosenPort, '127.0.0.1');
+      }, 280);
+
+      try {
+        const res = await startupCore.waitForBackendHealth({
+          port: chosenPort,
+          requestTimeoutMs: 120,
+          totalTimeoutMs: 180,
+          migrationGraceMs: 1500,
+          pollIntervalMs: 40,
+          isMigrating: () => true,
+        });
+        assert.equal(res.health.ok, true);
+      } finally {
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   const passed = results.filter((r) => r.passed).length;

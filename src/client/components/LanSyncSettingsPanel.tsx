@@ -48,13 +48,17 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
   const [newDeviceName, setNewDeviceName] = useState('');
   const [latestPairingCode, setLatestPairingCode] = useState<string | null>(null);
 
+  const loadInFlightRef = React.useRef(false);
+
   const loadData = async () => {
+    if (loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     setLoading(true);
     try {
       const [cfgRes, devRes, inbRes] = await Promise.all([
-        api.get<LanConfig>('/api/lan-sync/config'),
-        api.get<PairedDevice[]>('/api/lan-sync/devices'),
-        api.get<InboxItem[]>('/api/lan-sync/inbox'),
+        api.get<LanConfig>('/api/lan-sync/config', { timeoutMs: 15_000 }),
+        api.get<PairedDevice[]>('/api/lan-sync/devices', { timeoutMs: 15_000 }),
+        api.get<InboxItem[]>('/api/lan-sync/inbox', { timeoutMs: 15_000 }),
       ]);
       setConfig(cfgRes);
       setDevices(devRes);
@@ -62,6 +66,7 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to load LAN sync state', 'error');
     } finally {
+      loadInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -72,7 +77,7 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
 
   const saveConfig = async (patch: Partial<LanConfig>) => {
     try {
-      const updated = await api.put<LanConfig>('/api/lan-sync/config', patch);
+      const updated = await api.put<LanConfig>('/api/lan-sync/config', patch, { timeoutMs: 15_000 });
       setConfig(updated);
       toast('LAN sync configuration updated', 'success');
     } catch (err) {
@@ -84,9 +89,11 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
     e.preventDefault();
     if (!newDeviceName.trim()) return;
     try {
-      const res = await api.post<{ deviceId: string; pairingKeyHex: string }>('/api/lan-sync/devices', {
-        deviceName: newDeviceName.trim(),
-      });
+      const res = await api.post<{ deviceId: string; pairingKeyHex: string }>(
+        '/api/lan-sync/devices',
+        { deviceName: newDeviceName.trim() },
+        { timeoutMs: 15_000 }
+      );
       const pairPayload = {
         format: 'procurator-lan-pair-v1',
         deviceId: res.deviceId,
@@ -104,7 +111,7 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
 
   const handleRevoke = async (deviceId: string) => {
     try {
-      await api.del(`/api/lan-sync/devices/${deviceId}`);
+      await api.del(`/api/lan-sync/devices/${deviceId}`, undefined, { timeoutMs: 15_000 });
       toast('Device revoked', 'success');
       await loadData();
     } catch (err) {
@@ -114,7 +121,7 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
 
   const handleImport = async (id: string) => {
     try {
-      await api.post(`/api/lan-sync/inbox/${id}/import`, {});
+      await api.post(`/api/lan-sync/inbox/${id}/import`, {}, { timeoutMs: 25_000 });
       toast('Item imported successfully', 'success');
       await loadData();
     } catch (err) {
@@ -124,7 +131,7 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
 
   const handleDeleteInbox = async (id: string) => {
     try {
-      await api.del(`/api/lan-sync/inbox/${id}`);
+      await api.del(`/api/lan-sync/inbox/${id}`, undefined, { timeoutMs: 15_000 });
       toast('Item removed', 'success');
       await loadData();
     } catch (err) {
@@ -288,7 +295,12 @@ export const LanSyncSettingsPanel: React.FC<LanSyncSettingsPanelProps> = ({ toas
         ) : (
           <div className="divide-y rounded-lg border" style={{ borderColor: 'var(--pr-border)' }}>
             {inbox.map((item) => {
-              const payload = JSON.parse(item.payloadJson || '{}') as Record<string, unknown>;
+              let payload: Record<string, unknown> = {};
+              try {
+                payload = JSON.parse(item.payloadJson || '{}') as Record<string, unknown>;
+              } catch {
+                payload = { raw: item.payloadJson };
+              }
               return (
                 <div key={item.id} className="p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="min-w-0 flex-1">

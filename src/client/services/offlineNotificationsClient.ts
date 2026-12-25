@@ -177,7 +177,7 @@ export async function reconcileAndSyncOfflineSchedules(): Promise<{
   const res = await api.post<{
     status: NotificationSchedulerStatus;
     cachePayload: PublicScheduleCachePayload;
-  }>('/api/notifications/scheduler/reconcile', {});
+  }>('/api/notifications/scheduler/reconcile', {}, { timeoutMs: 10_000 });
 
   const nativeRes = await syncPayloadWithNativeOS(res.cachePayload);
   return {

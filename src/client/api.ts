@@ -206,25 +206,33 @@ export async function apiFetchBlob(
 export const api = {
   get: <T>(url: string, options?: number | { timeoutMs?: number; signal?: AbortSignal }) =>
     apiRequest<T>(url, typeof options === 'number' ? { timeoutMs: options } : options),
-  post: <T>(url: string, body?: unknown) =>
+  post: <T>(url: string, body?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) =>
     apiRequest<T>(url, {
       method: 'POST',
       body: body instanceof FormData ? body : body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
     }),
-  put: <T>(url: string, body?: unknown) =>
+  put: <T>(url: string, body?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) =>
     apiRequest<T>(url, {
       method: 'PUT',
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
     }),
-  patch: <T>(url: string, body?: unknown) =>
+  patch: <T>(url: string, body?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) =>
     apiRequest<T>(url, {
       method: 'PATCH',
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
     }),
-  del: <T>(url: string, body?: unknown) =>
+  del: <T>(url: string, body?: unknown, options?: { timeoutMs?: number; signal?: AbortSignal }) =>
     apiRequest<T>(url, {
       method: 'DELETE',
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
     }),
   blob: (url: string, options?: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number }) =>
     apiFetchBlob(url, options),

@@ -1,0 +1,122 @@
+# PROCURATOR — Integrate LAN Sync + Windows SQLite Fix and Produce Verified EXEs
+
+Act as a senior Electron, React, TypeScript, Node.js, SQLite and Windows release engineer. Work directly on the existing desktop Procurator repository; do not start a new app, redesign it or replace existing modules. Implement the changes, run the tests, commit the work and generate real Windows binaries through GitHub Actions. Do not merely describe what to do.
+
+## 1. Repository and verified starting points
+
+Repository: https://github.com/thinesh-1115C/Overall-dashboard-for-college-students-
+
+As observed on 17 December 2026:
+- Latest main commit: `a3152a82d8c09c362114a6c808c599228229f49e` — feat(sync): add local LAN sync feature and API endpoints. This commit is still version 2.9.0 and has not had a Windows build.
+- Windows database startup fix branch: `fix/windows-sqlite-startup-2.9.1`, commit `2d1619f92fae1990e271608065c4586a6334fc2f`, PR #1.
+- Successful Windows build: https://github.com/thinesh-1115C/Overall-dashboard-for-college-students-/actions/runs/49957004096
+- That build passed the full backend tests, SQLite FTS5 runtime verification and two real packaged application launches, but predates the LAN sync update.
+- The main branch has local LAN sync UI, listener, API, database changes and service. The existing working EXE does NOT contain those changes.
+- Desktop PR #2 is a separate draft offline companion implementation. Do not silently merge it or claim Bluetooth/USB/Wi-Fi Direct support from the LAN feature alone.
+
+Fetch current branches and commits before proceeding; use the latest actual state if newer than these references. Inspect AGENTS.md, package.json, lockfile, Electron config, server.ts, the database migration history and CI workflow before editing. Preserve any newer user changes. Never reset, force-push or overwrite main.
+
+## 2. Integrate both changes safely
+
+Create an integration branch from the latest main, e.g. `fix/windows-lan-sync-v2.10.0`. Merge the Windows startup fix branch or selectively apply its verified changes with source history preserved. Resolve conflicts manually. Check that neither the LAN functionality nor the startup fix is lost. Use the successful branch's actual code as the authority, not an imagined implementation.
+
+Suggested version: 2.10.0, unless the repository now uses a newer version; update package.json, lockfile, displayed version and release metadata consistently.
+
+Preserve:
+- Existing Electron app ID, product name, installation directory behavior and Windows app-data location.
+- All notes, LaTeX content, files and file metadata, Safe Notes/PIN vault, activity records, tasks, calendar, reminders, habits, expenses, projects, study progress, themes and settings.
+- Current Activity categories/subcategories, advanced engineering projects, and existing MCP access rules.
+- Existing user interface and navigation. Do not remove functionality to pass tests.
+
+## 3. Windows SQLite startup correction
+
+The previous v2.9.0 EXE encountered a SQLite SQL logic error on startup. The exact original SQL exception has not been fully captured, so treat the runtime diagnosis as provisional.
+
+Retain and review the verified v2.9.1 approach:
+- Package the tested standalone Windows x64 Node.js 22 runtime with working node:sqlite and FTS5 support; verify its version and SQLite capability before bundling.
+- Run the production backend with this shipped runtime, not an incompatible Electron embedded runtime or an assumed globally installed Node executable.
+- Keep backend files and native/runtime assets accessible outside ASAR wherever required. Resolve packaged paths using process.resourcesPath, and support Windows paths with spaces.
+- Preserve development-mode startup, production server bundling, secure loopback and health endpoint behavior, port conflict handling, process cleanup and single-instance behavior.
+- Log startup stages, SQLite diagnostics and meaningful errors locally without exposing PINs, secrets, tokens, notes or private data.
+- Never use a fallback that simply discards a database, disables search, bypasses migrations or silently opens a new blank workspace. Do not disable Safe Notes or app authentication.
+- Make installer and portable behavior consistent with the existing app-data policy. Do not relocate user data.
+
+## 4. Database migrations and backup safety
+
+Review the LAN-related changes in src/server/db.ts against the full existing migration history and the verified Windows startup branch.
+- Use an ordered, permanent schema-version migration consistent with PRAGMA user_version and existing migration conventions.
+- Preserve all existing data, foreign keys, indexes, FTS5 data and constraints; never rewrite historical migrations or reset the DB.
+- Back up the existing database using a SQLite-consistent method before migration, including safe handling of WAL and managed files; verify the backup.
+- Make schema upgrades atomic where SQLite supports it, recoverable on failure, and safe across restart.
+- Handle both clean installs and upgrades from older real schema versions using synthetic fixtures. Test a failed migration without destroying data.
+- If an existing database cannot open, report an actionable local diagnostic and leave the original intact. Do not upload user databases or private files to any service.
+
+## 5. LAN synchronization functionality and security
+
+Review and preserve these actual LAN files and their integrations:
+- server.ts
+- src/server/db.ts
+- src/server/lanSyncListener.ts
+- src/server/lanSyncRoutes.ts
+- src/server/lanSyncService.ts
+- src/server/routes.ts
+- src/client/components/LanSyncSettingsPanel.tsx
+- src/client/modules/SettingsModule.tsx
+
+Check the mobile repository's existing client contract when accessible: https://github.com/thinesh-1115C/PROCURATOR-MOBILE. Match the actual protocol, schema, version, routes and authentication; do not invent incompatible endpoint names or edit the mobile repository for this desktop release without permission.
+
+Requirements:
+- Sync using the same Wi-Fi router even without WAN internet; test local traffic only. Support a reachable laptop/phone hotspot LAN where the operating systems allow devices to communicate.
+- Allow mobile sync while the laptop has internet without requiring cloud servers or consuming mobile internet data for sync. Do not route private data through the internet.
+- Keep the main desktop HTTP server and MCP endpoints loopback-only. Expose only purpose-built sync routes on the LAN listener and only when explicitly enabled; never bind unrestricted general APIs to all interfaces.
+- Pair devices with explicit approval, expiring pairing credentials and device-specific revocable authentication. Use authenticated encryption or equivalent secure transport with a verified trust mechanism; do not send long-lived credentials or sensitive notes over unauthenticated cleartext LAN HTTP.
+- Restrict origins and network exposure, validate bounded payloads, reject malformed data, rate-limit pairing attempts and shut down the LAN listener when disabled.
+- Handle duplicate imports, request retries, conflicts, offline changes, interrupted transfers and revision tracking without data loss.
+- Safe Notes and their attachments, PIN hashes, vault keys and MCP credentials must never enter ordinary synchronization payloads or logs. Include tests for this.
+- Keep supported notes and study-material catalog metadata compatible with mobile use, including headings, filenames and LaTeX source. Preserve reminder, activity and expense behavior as implemented, and clearly report which record types are actually synchronized.
+- Display pairing and sync status, local address, connection errors and revocation controls. Do not request administrator access or open a broad Windows firewall rule silently.
+- Do not claim native Bluetooth, Wi-Fi Direct, USB, recurring native Android notifications or full bidirectional parity unless those implementations really exist and have passed hardware tests. These are separate milestones, not shortcuts for this release.
+
+## 6. Build and verification
+
+Keep the verified Windows workflow approach, using the existing Electron/electron-builder versions unless a documented incompatibility requires changing them. Make packaging reproducible using a compatible lockfile, Node 22 x64 and Windows runners. Trigger the integration branch for validation, PR builds and manual dispatch; configure appropriate release triggers.
+
+Run the full existing and new test suites, including:
+1. TypeScript typecheck / lint.
+2. Frontend build and production server bundle.
+3. Backend, MCP, notes, file manager, Safe Notes, PIN, calendar, projects, reminders, expenses and dynamic activity tests.
+4. FTS5 capability check with the exact packaged Node runtime, plus production bundle database tests.
+5. LAN sync integration tests: pairing, correct auth, rejected unauthenticated requests, duplicate retries, conflict handling, server disable/restart, Safe Notes isolation and LAN-only endpoint exposure.
+6. Database migration tests: existing schema upgrade, preserved settings/files, failure handling and verified backup.
+7. Actual packaged Windows app launch (not just npm dev, not just testing the source server). Test two successive launches with the same isolated workspace. Verify a persistent record survives restart, the UI opens and the backend health check succeeds.
+8. Exercise clean install and upgrade paths with synthetic data. When feasible, silently install the produced NSIS EXE into an isolated CI test location, launch, close, and launch the portable EXE separately. Distinguish these tests from unpacked-app smoke tests; do not claim installer or portable execution was tested if it was not.
+9. Detect failures/timeouts, upload diagnostics for failed runs, and block publication upon any required build/test failure.
+
+Use the verified v2.9.1 workflow and scripts as a baseline, including the standalone runtime preparation and packaged startup smoke test. Do not skip failing tests or weaken test assertions to make the workflow green. Diagnose each failure and fix its actual cause.
+
+## 7. Produce actual downloadable Windows files
+
+Create x64 artifacts using Electron Builder with:
+- `Procurator-2.10.0-x64-setup.exe`
+- `Procurator-2.10.0-portable-x64.exe`
+- SHA256SUMS.txt and release metadata with version, source commit, build timestamp, filenames and sizes.
+- Existing updater/blockmap metadata, if applicable.
+
+Adjust the filenames if the version changed from the suggested value.
+
+Verify each EXE exists and is nonempty, inspect the expected runtime assets and record checksums. Upload the installer and portable EXE as SEPARATE GitHub Actions artifacts, plus metadata; this allows me to download only the installer because hostel mobile data is limited. A combined archive may be optional, not the only option.
+
+Use a PR for integration. Once all required checks pass, report the PR and build links; merge into main and create the release/tag only if authorized or covered by the user's existing release instructions, never bypass branch protection. Release assets should be individual downloadable EXEs with checksums. Do not claim a release exists before GitHub confirms it. Do not claim Windows code signing unless a valid signing certificate was used.
+
+## 8. Completion criteria and final report
+
+Keep working until the source is integrated, tests pass, and GitHub produces both real EXE artifacts, or report the specific blocker and the precise remaining action. Do not just give me commands or a plan. If AI Studio cannot fetch branches or run GitHub Actions, make only verified edits, export/commit the patch and hand off the remaining build/release work to Codex with exact instructions and the affected files; do not fake access or build results.
+
+Report:
+- Final integration commit SHA, branch, PR and GitHub Actions run URL.
+- Exact version and direct authenticated download links for both files, including their actual sizes and hashes if available.
+- Test results, especially real packaged startup, SQLite migrations, app-data preservation and LAN synchronization.
+- Any limitations, including whether an existing real laptop database, physical Android device, installer execution or hotspot operation was actually tested.
+- Exact upgrade instructions: close Procurator, back up the existing data, install the newer version without uninstalling or deleting data, launch and validate, and pair the mobile companion locally.
+
+**Final goal:** One verified Windows desktop build containing the latest main-branch features, functional local LAN sync, the already verified SQLite startup correction, and safe migration/preservation of all existing user data. Do not produce the previous v2.9.1 binary again and label it as the latest LAN-enabled build.

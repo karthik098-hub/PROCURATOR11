@@ -1,0 +1,78 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.procurator.desktop",
+  "productName": "Procurator",
+  "copyright": "Copyright © 2026 Procurator",
+  "electronVersion": "35.1.5",
+  "directories": {
+    "output": "release",
+    "buildResources": "public"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "public/icon.png",
+    "public/assets/branding/**/*",
+    "public/assets/startup/**/*",
+    "package.json",
+    "!procurator-data/**/*",
+    "!procurator-data-*/**/*",
+    "!tests/**/*",
+    "!release/**/*"
+  ],
+  "asar": true,
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      },
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "icon": "public/icon.png"
+  },
+  "protocols": [
+    {
+      "name": "Procurator Protocol",
+      "schemes": [
+        "procurator"
+      ]
+    }
+  ],
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
+    "include": "electron/installer.nsh",
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Procurator",
+    "runAfterFinish": true,
+    "differentialPackage": true,
+    "artifactName": "${productName}-${version}-${arch}-setup.${ext}"
+  },
+  "portable": {
+    "artifactName": "${productName}-${version}-portable-${arch}.${ext}"
+  },
+  "asarUnpack": [
+    "dist/**/*",
+    "public/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "build/node-runtime",
+      "to": "node-runtime",
+      "filter": [
+        "**/*"
+      ]
+    }
+  ]
+}

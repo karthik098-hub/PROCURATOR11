@@ -1,0 +1,179 @@
+# PROCURATOR — UNIFIED UI, TRANSPARENCY, ACCESSIBILITY AND COMPLETE FILE MANAGEMENT REPAIR
+
+## Objective and implementation scope
+
+Act as a senior React/TypeScript/Tailwind CSS/Vite/Express/SQLite, Windows Electron and Android WebView engineer. Work on the existing Procurator application currently open in Google AI Studio. Implement the actual repairs, not just recommendations or mock interfaces. I report two problems: newly added expense subcategories appear transparent/faded, and files cannot be opened. Fix both underlying causes, then audit other modules for similar visual and file-handling defects.
+
+Preserve existing design identity, functionality, financial calculations, databases, user-created themes, layouts, protected content and previous LAN synchronization improvements. Do not regenerate the application, reset data, remove security or introduce unrelated feature changes. Work offline wherever the operation only needs local files.
+
+Mobile repository: https://github.com/thinesh-1115C/PROCURATOR-MOBILE
+
+Mobile integration branch last known: `android/lan-companion-apk` (verify current branch and commit).
+
+Desktop repository: https://github.com/thinesh-1115C/Overall-dashboard-for-college-students-
+
+My phone uses Android 16 and my HP laptop uses Windows 11. Start in the version where the bugs occur (mobile first for the reported mobile-file issue). Audit and port verified shared fixes to the other platform's current branch; do not overwrite newer features with an older fork. Keep both native platform identities and permanent storage paths. If only one repository is available, complete and test that repository first and clearly list the matching changes still required in the other.
+
+Implementation order: reproduce both bugs; prioritize real local file opening (especially PDF/study documents); fix expense subcategory correctness and shared UI tokens; complete import/export/native file actions; audit all modules and themes; run regression tests and package only verified builds. Keep LAN sync working and do not expand its scope before the basic authenticated connection is verified.
+
+## 1. Reproduce and diagnose the file-opening failure
+
+Read AGENTS.md, package.json, current source, migrations, native platform configuration, tests and latest build information.
+
+Inspect current versions of:
+- src/client/components/ManagedFileManager.tsx, AuthenticatedFilePreviewModal.tsx
+- src/client/api.ts, src/client/platform/platformAdapter.ts and nativeOffline.ts
+- src/client/modules/StudyHubModule.tsx, notes, projects, resources, tools and other attachment users
+- src/server/routes.ts, storage/path confinement, managed file services, database/migration, backup/restore and security modules
+- electron/main.cjs, preload/IPC, electron-builder configuration
+- android-offline/app/src/main/java/com/procurator/offline/MainActivity.java, AndroidManifest.xml, native bridge, Gradle, server-entry.ts and prepare-runtime.sh
+- existing mobile, file, security, backup, offline and platform tests.
+
+Concrete findings from the known mobile code:
+- AuthenticatedFilePreviewModal uses api.blob() to load protected bytes and creates blob URLs, classifies PDF/image/audio/video/text, and rejects inline previews larger than a 40 MB safeguard. Preserve its auth, revocation and lock behavior but verify its rendering.
+- Android MainActivity has a WebView file chooser callback, allows local/blob/data/about resources and blocks external navigation. That alone does NOT implement native file opening, downloading or external sharing.
+- platformAdapter currently has browser-oriented blob downloads and browser share handling. Android project README explicitly calls native export/download bridge experimental/not implemented. Do not assume a browser anchor download means a file exists in Android Downloads.
+- These are possible or known architectural gaps, not proof of the exact failure on my phone. Check whether the failure starts at clicking, selection/navigation, metadata lookup, missing physical bytes, HTTP response, authentication, rendering, MIME support, native open intent, output destination or another layer.
+
+Reproduce with actual small synthetic PDF, JPEG/PNG, TXT, CSV, DOCX, PPTX, XLSX, ZIP, audio and video files, as appropriate. Test one file larger than the inline limit. Use isolated fixture workspaces. Record actual HTTP response codes, sanitized diagnostics, file size, SHA-256 and display status. Compare Android WebView, browser and desktop. Do not display sensitive paths, access tokens, file contents or private user data in logs.
+
+## 2. Reproduce the expense subcategory visibility bug
+
+In Money Manager → Expenses, when I add a new subcategory, the subcategory appears but looks transparent/faded or difficult to read. The exact reason is not yet confirmed. Reproduce this with both a newly created active subcategory and an existing subcategory, then inspect the real computed styles of the affected row, dropdown, popup and all ancestor containers.
+
+Check in the expense creation/edit form, category manager, subcategory picker, category tree and transaction filters, wherever the actual application exposes these controls. Fix the root cause: accidental opacity inheritance, transparent or missing background, low-contrast text, incorrect theme token, archive/disabled state incorrectly applied, stale selection state, native select/option styling, overlay stacking, animation not completing, or a different demonstrated issue. Do not assume any particular cause without inspecting it.
+
+## 3. Expense category correctness
+
+- Newly created expense categories and subcategories must appear immediately after a successful save, fully legible and selectable, in all relevant category lists and transaction forms.
+- Preserve their real parent/child relationship, IDs, classification, hierarchy, order, names, archived state, existing transactions and references. Never create fake or duplicate categories or reset existing data to solve a styling issue.
+- Verify the backend and UI agree whether the item is actually active, archived, disabled or pending. Do not remove legitimate disabled/archive semantics. Archived or disabled records must be clearly marked and still readable.
+- Test creating, editing, selecting, renaming, reordering, archiving, restoring, cancelling, and reopening the category manager and transaction form. Test save, reload and app restart.
+- Existing financial calculations and exact integer paise arithmetic must remain unchanged. Do not change transaction records, balances, Safe Notes, or other unrelated logic.
+
+## 4. Fix file selection and opening from every module
+
+- Single tap on mobile opens file preview or appropriate action; preserve selection/multi-select mode explicitly, provide a clear Open action when selected. On desktop, retain normal click/select/double-click/keyboard conventions and explicit Open/Preview actions.
+- Ensure opening from Study Hub (semester, GATE, custom categories, Notes/Textbooks/PYQs/Question Bank), Resources, Projects, General Notes attachments, Tools & Components, and other file lists all use the same canonical managed file opener.
+- Resolve stable file IDs against current database/API metadata; do not guess path, depend on display-name extension alone, store absolute device paths as identity, or confuse a folder with a file.
+- Ensure real file-open actions are not disabled by click-through overlays, wrong stacking, pointer-event settings, missing event handlers, stale activePreviewFileId, fake loading states or erroneous navigation guards.
+- If a record references missing/corrupt bytes or a desktop-only remote catalogue entry, show a clear status and provide an appropriate non-destructive retry/relink/transfer request. Do not pretend a catalogue filename means file bytes exist on the phone. Desktop catalogue exchange currently synchronizes metadata, not general file bodies. Do not claim all files are synchronized unless implemented and verified.
+- Provide consistent filename, file type, size, owner/folder, Open/Preview, Open with, Download/Save copy, Share and details actions where supported. Clearly state unsupported actions and cancellation; never silently fail.
+
+## 5. Native Android file preview and open-with support
+
+### Inline rendering
+- Implement reliable PDF viewer for Android WebView. Do not rely on browser PDF plugin/iframe support. Prefer a bundled offline PDF.js viewer (or a native PdfRenderer integration with correct page rendering and resource handling), loading authenticated data from existing local backend or secure file bridge. If using PDF.js, bundle a compatible worker and assets locally; no CDN, external font dependency or online conversion required. Verify real page rendering, page number, swipe/scroll, zoom, rotation as appropriate, text search if supported, fit width, and large PDF loading/virtualization. Never claim PDF support based on a blank iframe.
+- Images: preserve aspect ratio, pinch/zoom, rotation and fit-to-screen; handle high resolutions, corrupt images and memory limits. Support common formats that platform decoders support.
+- TXT, Markdown, LaTeX, CSV, JSON and code: show safe text or sanitized, bounded rendering with appropriate encoding, wrapping and search. Use existing local KaTeX for math. Never execute untrusted HTML/JS/scripts/macros. Treat HTML/SVG files carefully; use safe sanitized preview or external open rather than active script execution in the trusted WebView.
+- Audio/video: use supported codecs, accessible controls, authenticated streaming/range reads where feasible and an external-viewer fallback for unsupported codecs. Do not load huge media completely into JavaScript memory.
+- Office formats DOC/DOCX, PPT/PPTX, XLS/XLSX, engineering files (MATLAB, KiCad, LTspice, etc.), ZIP and other binary formats: do not mislabel a generic file icon as a preview. Provide genuine supported viewer or secure Open with / Save copy fallback to installed compatible Android app. Avoid adding huge libraries, cloud conversion or macro execution merely to claim every format is previewable. Clearly explain when no compatible app is installed.
+- APK size and memory overhead must remain reasonable for phones and limited mobile data. Use lazy-loaded local viewer chunks, bounded preview memory, streaming/paging, cancellation and appropriate cleanup. No unnecessary network calls.
+
+### Native file bridge
+- Add or correct a narrowly scoped, authenticated native Android bridge for opening, saving and sharing files. Prefer Android Storage Access Framework (system document picker and ACTION_CREATE_DOCUMENT for explicit Save As), scoped storage/MediaStore where appropriate, and a FileProvider content:// URI with temporary URI read permission for ACTION_VIEW/ACTION_SEND. Do not expose file:// URIs, arbitrary filesystem access, executable files, broad bridge methods or raw authentication secrets.
+- Native requests should identify an authorized managed file ID or an authenticated one-time capability; enforce origin, session and app/vault lock validations, MIME/size limits, path confinement and user intent. Avoid unrestricted JavascriptInterface; if using message channel, restrict trusted loopback origin and validate messages/nonces. Do not weaken the current WebView network restrictions or disable auth to make file opening work.
+- Stream bytes directly from trusted backend/native storage into the chosen document or a private temporary cache file; avoid base64 bridge transfers and whole-file copies for large documents when possible. Sanitize output filenames, handle collision safely, ensure path traversal and malicious MIME/file content cannot escape designated directories.
+- Require a real Android chooser/viewer action and meaningful success/failure feedback. If the user cancels, do not report downloaded or opened. If no compatible viewer, provide Save copy or explain compatible application requirement.
+- A file explicitly exported/shared is outside Procurator and may persist in another app; show an appropriate privacy notice. Protect Safe Notes/vault content and do not allow its protected files to be exported or opened outside the existing policy. Revoke temp URI access and clean private previews on close/lock/time expiry while not disturbing explicitly saved copies. Never claim external copies can be remotely erased.
+- Test the existing WebChromeClient onShowFileChooser path with Android's system picker, selecting multiple files, file provider URIs, cancellation, cloud-provider documents that are locally available, and restart.
+- Preserve no-internet operation: no web service is needed to open locally present files.
+
+## 6. Desktop Windows / Electron file open workflows
+
+- Repair real in-app preview and external open actions via constrained preload/IPC under context isolation and sandbox settings. Use safe, canonical managed-file mapping and platform-specific default application open behavior after validating current app session and file authorization.
+- Allow Windows Explorer file picker, drag-and-drop, multi-file selection, Save As, ZIP downloads and "Open containing folder" only for allowed files/locations and explicit user intent. Do not expose arbitrary shell execution/paths, command interpolation, public local server or unrestricted Electron IPC.
+- Preserve native file associations, handle no installed viewer, file deleted or moved, permissions, locked files and long/special characters in supported file names. Offer download/save location and actionable errors. Do not rewrite source files.
+- Retain desktop layout and 14-module navigation. Verify both Electron packaged application and dev/browser behavior; desktop browser fallback must not pretend an Electron-specific bridge exists.
+
+## 7. Complete file lifecycle and reliable persistence
+
+- Import/upload: use canonical local managed storage, preserve original name, MIME type (validate actual bytes when appropriate), byte count, checksum, file owner/category/folder and unique ID; verify file physically exists and bytes match before success. Progress indicator, cancel/retry, partial failure statuses, duplicate handling and no orphan stale metadata. Never load bulk files all into RAM.
+- Organize: create/rename folders, rename files, move/copy, drag-drop, multi-select, sort/search, safely delete to Recycle Bin, restore and backup. Preserve reference integrity and category assignment; no silent hard delete. Do not overwrite user files accidentally.
+- Download/export: single file and bulk ZIP, native Android Save As and Windows destination, progress/cancel, collision confirmation if appropriate, correct MIME and extension, real write result and verified byte counts. Browser download fallback only where actually supported.
+- Backup: existing verified .procurator archive including files, attachments and their checksums must remain usable. Round-trip backup/restore with fixtures; preserve encrypted vault data and verify safe restore. Never wipe or recreate the user's workspace, alter paths or break schema compatibility.
+- If phone only has desktop catalogue metadata, clearly label available locally / metadata only / transfer pending / failed. Phase actual authorized file transfer separately after LAN handshake and sync fundamentals pass, with chunked verified transfer, resume/retry, manual opt-in and no mobile data consumption by default. Do not switch to internet automatically.
+
+## 8. Inspect and repair the common design system
+
+Read AGENTS.md, current component definitions, theme token system, adaptiveColorEngine, theme validation, CSS and corresponding tests first. Inspect the current versions of:
+- src/client/modules/MoneyManagerModule.tsx
+- src/client/components/CategoryManagerModal.tsx and related category/subcategory components
+- src/index.css; theme definitions and adaptive color engine
+- All shared modal, dialog, popover, dropdown, menu, select, combobox, tooltip, context menu, sheet, tab, button and form components.
+The exact paths can differ between mobile and desktop; locate current code instead of assuming stale paths.
+
+### Surface opacity and text contrast
+
+- Functional menus, popup lists, select option menus, modal/dialog cards, nested category lists, drawers, sheets and context menus must use a fully opaque, theme-aware surface at the text-bearing layer. Underlying text and controls must not show through and distract from the contents.
+- Use semantic theme tokens such as --pr-dropdown-bg, --pr-modal-bg, --pr-panel-bg, --pr-input-bg, --pr-text-primary, --pr-text-secondary, --pr-heading, --pr-border and --pr-focus-ring where already defined. Verify their resolved values; a token itself may have an alpha channel or be missing. Provide a validated theme-aware opaque fallback and correct token generation at the source where necessary.
+- Keep intentionally translucent decorative accent backgrounds, hover highlights, backdrop dimming and disabled affordances where appropriate, but do not apply opacity to whole functional containers or nested readable text. If a dimmed backdrop is needed, render it independently of the modal content. Avoid indiscriminate !important, global opacity:1 or hardcoded black/white overrides which break themes.
+- Ensure normal text contrast at least 4.5:1 against its effective background, large text and meaningful non-text UI controls at least 3:1 where applicable. Use readable secondary/placeholder text and clear visual selected, focus, hover, pressed, error, success, disabled and archived states. Do not rely on color alone to communicate state.
+- Check inherited opacity, color-mix, rgba/hex alpha, transparent class combinations, backdrop filters, CSS cascade and theme scope for incorrectly faded controls. Check native select and option rendering independently in Chrome, Electron and Android WebView; use a themed accessible custom control only if native controls cannot meet requirements, preserving all keyboard, screen-reader and touch behaviors.
+- Correct z-index/stacking context, portalling, viewport clipping, scroll containers, overlay positioning and pointer events so menus appear above the appropriate surface, remain readable, and are clickable. Never make a hidden or disabled control interactive unintentionally.
+- Test nested dialogs and menus, including one modal opening another, long lists, scrolling, focus return, escape/back, outside click, keyboard navigation and touch targets.
+
+## 9. App-wide visual audit for similar issues
+
+Audit ALL modules, not just the expense page:
+- Money Manager: income/expense category lists, transactions, accounts, borrowed/lent, subscriptions, analytics, filters, date pickers and amount visibility.
+- Planner, Calendar, reminders, tasks, activity timer and habit tracker.
+- Academics/Study Hub, Progress/Analytics, Revision/Review, Activity Log, and study file/folder menus.
+- Projects, Tools & Components, Future Plans, Resources, Other Skills/Books.
+- Notes and its editor, formatting toolbar, note/file menus, LaTeX previews, ordinary and PIN-protected screens (never expose protected contents).
+- Settings, Appearance, category management, sync/device pairing and other existing panels.
+- Global search, quick create, notifications, recycle bin, tooltips, contextual menus, navigation drawers and export/import dialogs.
+
+Resolve similar verified transparency, washed-out text, invisible labels/icons, white-on-white/black-on-black text, transparent drop-down backgrounds, overlapping foreground/background elements, clipping and controls that are inaccessible because of layering. Make fixes in shared components where possible, not duplicated one-off patches. Keep the visual identity and layout intact; do not redesign the entire application.
+
+## 10. Themes, responsive layout and accessibility
+
+Test every built-in theme (including dark/light) plus representative bright, dark and very saturated custom accent colors from the global color picker. Validate live appearance preview as well as saved themes, theme switch and restart. Preserve user-created themes and colors; fix invalid token fallback non-destructively and don't reset preferences.
+
+Test existing desktop Electron, Android WebView/mobile layouts and browser runtime. Test at 320, 360, 390, 412 and 768 CSS pixels, plus common desktop sizes. Check display scaling and large text, portrait/landscape, keyboard-open and short viewport. Preserve native Android safe areas, bottom navigation and compact layouts. Do not make fonts unreadably small to avoid overflow. Use accessible labels, proper semantic roles and visible focus rings. Preserve real app lock and vault isolation.
+
+## 11. Security, performance and accessibility (mandatory)
+
+Preserve AGENTS.md invariants: local-first SQLite, permanent storage directories, stable app identities, safe managed path validation, parameterized SQL, data migrations, App Lock and Safe Notes isolation. Keep authenticated file streams with X-Procurator-App-Token (and applicable vault token), no tokens in URL query strings, no direct unauthenticated protected iframe/img/video requests, Cache-Control: no-store for private content, protected bytes excluded from service-worker caches, cancellation and blob URL cleanup. Verify HTTP Range 206 support for media and appropriate 416 behavior where required. Use safe authenticated chunk streaming if needed rather than disabling authorization. No public exposure of local backend, new cloud service, external conversion or telemetry.
+
+Apply the shared visual design and responsive requirements above to every file-management surface, including file previews, pickers, progress dialogs, error messages and native bridge feedback. Provide clear empty/loading/unsupported/permission-denied/file-missing/error states and retry. Test long filenames, special characters, low memory, large documents, repeated previews and process restarts. Focus/keyboard/Back behaviors follow existing platform conventions.
+
+## 12. Unified acceptance tests and regression verification
+
+Use temporary test workspaces and synthetic records, never my real database. Reproduce the reported problem before the fix and show before/after screenshots of the same state in the same theme. Include a newly created expense subcategory and ensure it is visually opaque, readable, enabled, selectable and persists. Test one example of each shared overlay type and themes. Add automated browser/UI regression tests, computed-style checks including ancestor opacity and effective background/foreground contrast, and relevant logic tests. Do not count source-string existence checks alone as visual verification.
+
+Run current type checks, relevant unit/integration tests, production UI build, and available real Electron/Android UI smoke tests. Verify each action actually works. Document skipped tests and untested platforms honestly. If a platform build is requested, preserve signed app identity, permanent data path and upgrade compatibility; never force uninstall or clear app data. Do not touch ongoing LAN sync implementation except for verified visual fixes.
+
+### File handling verification
+
+Use fresh temporary repositories/databases, synthetic files and no real user data.
+
+A. Each supported format: import a valid PDF, image, text/CSV, audio/video, office document and ZIP. Verify SHA-256 of stored bytes. Open supported inline formats, inspect actual rendered bytes/pages, use Zoom/Close and reopen. Verify external viewer or Save As fallback for unsupported format. No fake preview success.
+
+B. Android 16 native: use actual emulator/device if available to start packaged APK, upload via Storage Access Framework, open PDF in real viewer, open Office file through chooser, save a file to actual destination, share via permitted content URI, cancel selection/export and confirm no false success. Force-stop/reopen and verify files/metadata persist. Check offline with router internet disconnected. Record skipped tests honestly; a successful Gradle build or static checks alone does not prove the device opens files.
+
+C. Windows packaged Electron: install/update without deleting workspace, open/import from Explorer, preview, external Open with, save and bulk ZIP; inspect actual file bytes. Preserve data after restart and update.
+
+D. Security and negative tests: PIN lock during preview/file transfer, Safe Notes restrictions, invalid/revoked session, unauthorized file ID, traversal request, malicious names/MIME, corrupted files, missing bytes, empty file, unsupported format, large file, cancellation and interrupted download. No sensitive file leak or poisoned cache. Check 401/403/423 and correct actionable UI messages.
+
+E. File management: create/rename/move/copy folders and files, multi-select, recycle/restore, backup/restore verified checksums; confirm related notes/projects/file IDs survive. Test theme switching and render screenshots at small Android widths/desktop sizes. Run existing full typecheck/test/build suites, add real UI and service regression tests (not only static source checks).
+
+## 13. Release and update safety
+
+Work on the correct repository branch. Make focused commits, preserve versioning, desktop appId and Android com.procurator.offline identity, increment Android versionCode monotonically if releasing. Keep previous working safe-area changes. For mobile use a persistent private signing key, not a new ephemeral debug certificate on every build; follow the existing workflow secret configuration and ask me to set it privately if needed. Compare signer identity and test in-place update with same key using adb install -r. Never ask me to uninstall or clear data to fix file opening. If old signing key is unavailable, describe one-time migration and verified backup requirement rather than silently forcing a reset. Windows installer must preserve permanent data.
+
+Build real ARM64 APK (primary), optional universal if requested, and Windows installer/portable only when needed. Verify signed APK manifest/ABI/alignment, checksums, launch and file opening. Upload correct verified artifacts, report limitations and actual device status. Do not mark physical-device testing successful unless actually observed.
+
+## 14. Deliverables and completion criteria
+
+Provide a single consolidated implementation report covering both repairs:
+
+- Confirmed root causes of the expense subcategory transparency and file-opening failures, with observed reproduction evidence; distinguish confirmed defects from hypotheses.
+- Updated shared design tokens, styling, components, storage services and native platform bridges; explain why each repair is shared or platform-specific.
+- Other similar issues discovered and fixed, with module, theme and device coverage.
+- File-format support matrix showing genuine in-app previews, external Open with, unsupported and metadata-only states.
+- Before/after evidence for the transparency defect and file opening, plus tests for each supported workflow, including skipped or failed tests.
+- Changed files, focused commits, build artifacts (where requested and verified), and clear steps to open, preview and save an actual file.
+- Remaining limitations and next actions, including actual local file transfer if not implemented.
+
+Do not declare success merely because the UI compiles, an Open button is present, the APK builds or the app displays a file name. The repair is complete only when the tested subcategory is readable, active and selectable after restart and the relevant file workflow successfully opens real local bytes in the supported platform, with protected data, existing records, themes and functionality preserved. If a physical Android/Windows test cannot be run, state exactly what remains unverified. Do not make unrelated changes or proceed to broader connectivity features until the primary repairs pass.

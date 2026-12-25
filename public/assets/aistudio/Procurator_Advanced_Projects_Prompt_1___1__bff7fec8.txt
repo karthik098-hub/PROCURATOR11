@@ -1,0 +1,112 @@
+# PROCURATOR DESKTOP — ADAPTIVE ENGINEERING PROJECT WORKSPACE, DIARY AND REPORT SYSTEM
+
+## 1. Objective and implementation scope
+
+Upgrade the existing Projects module of the Windows desktop version of Procurator into a simple, adaptive engineering project workspace and permanent project knowledge archive. A completed project must explain its original objective, design decisions, development process, resources, experiments, failures, results and final outcome even years later.
+
+Use the existing Electron, React, TypeScript, Express and SQLite architecture. Inspect the current repository, database schema, components, project APIs, file manager, activity timer, Tools & Components, Money Manager, Notes, categories and MCP tools before implementing. Reuse existing functionality instead of rebuilding the application. Do not introduce Android-specific architecture or change unrelated modules. Preserve existing data, application identity, installation compatibility and security boundaries.
+
+## 2. Classification: flexible domains, subcategories and tags
+
+Provide three independent selectable domains: Hardware, Software and Simulation. Selecting more than one produces combined categories automatically: Hardware + Software, Hardware + Simulation, Software + Simulation, or all three. Allow a General/Research project without forcing engineering fields. Store domains as stable identifiers rather than parsing category names. Allow users to create, rename, reorder and archive categories and subcategories without losing project associations.
+
+Suggested subcategories:
+- Hardware: Analog Electronics, Digital Electronics, Embedded Systems, IoT, PCB Design, VLSI/FPGA, RF and Antennas, Sensors and Instrumentation, Power Electronics, Robotics, Communication Hardware.
+- Software: Desktop Application, Mobile Application, Web Application, Backend/API, Database, Automation, AI Assistant, AI Model, ML Model, Deep Learning, Computer Vision, Speech Processing, Data Science, Operating Systems, Cybersecurity.
+- Simulation: Analog Circuit Simulation, Digital Logic Simulation, DSP, Communication Systems, Control Systems, Electromagnetics, RF and Transmission Lines, Semiconductor Simulation, MATLAB/Simulink Modelling, Robotics Simulation.
+
+Allow multiple relevant subcategories within each selected domain and free-form tags. Treat Codex, Antigravity, Claude Code, VS Code, MATLAB, LTspice and KiCad as development tools rather than mandatory project categories. Optionally filter projects by tools used, technologies and AI-assisted development method.
+
+Changing domains must update the visible dashboard without deleting historical data. Provide a clear option to show sections from former domains.
+
+## 3. Simple project creation and project library
+
+Keep the initial creation form lightweight: project name, domain(s), optional subcategories, objective, status and optional target date. Everything else can be added later. Offer Blank Project and relevant domain templates. Never require a user to complete a long form before creating a project.
+
+Keep the existing status groups: Yet to Start, In Progress, On Hold, Completed and Dropped. Provide search, category/subcategory filters, sorting, grid/list view and archive. Project cards show title, category, status, progress, next milestone and last activity. Avoid excessive badges and redundant cards. Preserve manual progress; optionally allow milestone-derived progress with an explicit mode switch. Do not equate project completion with milestone count alone.
+
+## 4. Adaptive project dashboard
+
+Use a consistent shell with a project header, compact section navigation, a central journal/report area and an optional collapsible right summary panel. Prefer a document-like layout over a dense grid of widgets. The header includes title, status, domain/subcategories, progress, dates and quick actions: Add Log, Add Milestone, Add Resource, Start Timer and View Report.
+
+Common sections: Overview, Journal, Milestones, Tools & Resources, Expenses, Files & Links, Tests & Results, Report. Domain-specific sections appear only when relevant; combined projects show the union of applicable sections with common information displayed once. Allow users to hide, reorder or collapse sections, and restore defaults. Avoid overwhelming a new project with empty panels. Preserve keyboard/mouse workflows, responsive layout and existing themes.
+
+The overview should read like a concise living report: objective, problem statement, motivation, expected outcome, scope, constraints, current state, next action and recent journal activity. Include a small optional summary of time, cost and milestones. Each field should be editable independently. Provide a clear empty state and autosave with reliable saved/error indicators.
+
+## 5. Project diary: central source of development history
+
+Make the chronological project journal the primary working interface. Support daily entries and multiple sessions per day. Each entry has an ID, date/time (editable), title, rich text/Markdown, optional duration, entry type, tags, linked milestones and attachments. Entry types include Work Session, Research, Design Decision, Experiment, Problem, Debugging, Failure, Solution, Meeting, Idea and Result.
+
+Provide optional prompts inside the editor: What did I plan? What did I actually do? Why did I choose this approach? What tools/components did I use? What failed? What did I observe or learn? What is the next step? Allow free-form writing without forcing these prompts every time.
+
+Support images, screenshots, schematics, code blocks, equations, tables and links using existing Notes/file infrastructure where appropriate. Allow inline references to components, expenses, datasets, experiments, versions and files. Provide timeline grouping by date, search, filters, chronological/reverse sorting, editing and export. Keep manual journal entries distinct from automatically recorded activity.
+
+Optionally record meaningful events such as milestone completion, project status change, work-session completion, resource changes and experiment results in a separate activity timeline. Never create repetitive autosave logs or claim that work was performed simply because a file was added. User-edited history should retain timestamps and revision information where feasible.
+
+## 6. Objectives, milestones and work sessions
+
+Support the main objective, sub-objectives, measurable success criteria and acceptance conditions. Each milestone has title, description, target date, completion date, status, optional weight, prerequisites, deliverables, evidence and linked journal entries. Provide simple milestone checklists with dependencies only when needed. Allow reordering and changes to dates without deleting historical completion evidence.
+
+Integrate the existing activity timer and Study Log/Progress system with stable project IDs. Record start/end time, duration, activity category, description and optional linked milestone/log. Do not double-count a session when it appears in both the project and global study/activity log. Show total time, recent sessions and optional time breakdown. Allow manual time correction with a clear audit trail.
+
+## 7. Hardware workspace
+
+Show applicable sections for selected hardware subcategories:
+- Design: architecture, circuit diagrams, schematics, block diagrams, pin mappings, PCB layouts, datasheets, design calculations and design revision history.
+- Components/BOM: part name, part number, specification, quantity, unit, stock availability, unit price, supplier, datasheet, purpose and optional alternative. Link to existing Tools & Components inventory without duplicating inventory records. Distinguish allocated, consumed, purchased and reusable components. Do not automatically change inventory stock without an explicit confirmed action.
+- Implementation: breadboard/prototype photographs, wiring notes, PCB revisions, assembly procedure and safety considerations.
+- Hardware tests: expected/measured values, units, conditions, instrument used, observations, pass/fail, uncertainty where applicable and associated evidence. Allow different prototype revisions to be compared.
+
+Embedded projects additionally support microcontroller, firmware version, pin assignments, communication protocols and interfaces. Digital/VLSI projects can include truth tables, timing diagrams, HDL, synthesis reports and resource utilization. Show these optional specialized fields only when relevant.
+
+## 8. Software workspace
+
+Show requirements, features, architecture diagrams, modules, tech stack, programming languages, frameworks, libraries, repository links, branch/commit/version references, database schema references, APIs, development environment, deployment details, build artifacts and test results.
+
+Provide a Development Tools section: tool name, type, version, purpose, configuration notes, links and optional associated journal entries. Include tools such as Codex, AI Studio, Antigravity, VS Code and GitHub. For AI-assisted coding, support prompt history, generated changes, validation performed, bugs encountered and decisions accepted/rejected. Distinguish AI-generated suggestions from verified implementation. Do not store API keys, access tokens, passwords or other credentials in ordinary project fields or reports.
+
+Support version/release history, issues and debugging notes, feature completion, unit/integration/manual test results, and build/download links. Repository synchronization is optional; do not require online access for normal project use.
+
+## 9. AI/ML model workspace
+
+For AI Model, ML Model, Deep Learning, Vision or Speech projects, show additional optional sections: problem formulation, intended use, model architecture, parameter count, base model/version, dataset sources and licenses, dataset size and splits, preprocessing, training configuration, experiments/runs, hardware and compute used, model checkpoints, metrics and deployment.
+
+Each experiment/run records hypothesis, configuration, hyperparameters, seed, dataset version, training/evaluation dates, runtime, results, artifacts, notes and comparison with previous runs. Provide configurable metrics such as loss, accuracy, precision, recall, F1, ROC-AUC, latency, model size and memory usage. Include FAR/FRR and threshold for wake-word models when applicable. Preserve metric units and distinguish training, validation and test sets. Show measured versus target values. Never invent experiment results or mark a model validated without evidence.
+
+## 10. Simulation workspace
+
+Include simulation objective, theory, assumptions, mathematical models, software and version, parameters with units, input signals, solver/settings, simulation files, plots, results, interpretation and limitations. Support multiple simulation runs with distinct configurations and outputs. Compare expected theoretical values, simulated values and real measured hardware values for combined projects. Allow users to link MATLAB scripts, Simulink models, LTspice circuits and other supported files. Store references and results without claiming to run external simulators unless an actual integration exists.
+
+## 11. Unified tools, resources and expenses
+
+Maintain a unified resource register with type, name, purpose, version/specification, quantity where relevant, source, usage notes and links. Resource types include components, instruments, applications, AI tools, libraries, datasets, reference books, research papers, cloud services and laboratory resources. Filter by domain and resource type. Reuse existing resource and inventory IDs when available.
+
+Expenses include date, item/service, category, quantity, rate, total, currency (default INR if consistent with existing settings), payment status, supplier, receipt and linked component or tool. Separate estimated budget from actual expenditure and borrowed/reused resources from purchases. Link actual expenses to existing Money Manager transactions so totals are never counted twice. Support budget remaining, category totals and reimbursement if applicable. Editing a linked transaction should update the displayed totals consistently.
+
+## 12. Files, links and evidence
+
+Use the existing managed-file system and internal document reader. Organize project files by configurable folders such as Requirements, References, Design, Code, Datasets, Simulation, Experiments, Test Results, Photos, Receipts, Releases and Reports. Do not duplicate files merely because multiple logs or milestones reference them. Support drag-and-drop, file metadata, versions, search, authenticated previews and existing large-file transfer mechanisms. Preserve original bytes and stable IDs. Link external resources with title, URL, description and date accessed. Distinguish a saved local file from a remote reference that may no longer be available.
+
+## 13. Living project report and final archive
+
+Add a Report tab with a continuously updated structured report assembled from actual project records. Include: title and dates; abstract/summary; problem statement; objectives and success criteria; background/theory; requirements and constraints; methodology and architecture; domain-specific implementation; tools, components and resources; milestone history; significant design decisions; development journal; experiments/tests/results; failures and solutions; expenses and time; final outcome; limitations and future improvements; lessons learned; references and evidence appendix.
+
+Provide editable narrative sections separate from automatically populated tables. Generated summaries must be grounded in recorded project information; mark missing information as Not recorded. Preserve chronology and distinguish planned from completed work, hypotheses from measured results, and AI suggestions from verified facts. AI-assisted summaries are optional and require explicit user action; offline deterministic reports must work without AI.
+
+Offer concise summary, detailed engineering report and full archival report modes. Provide a preview, section selection, table of contents, page numbers, figures/captions, clickable links and evidence references. Export to PDF and Markdown, and DOCX if reliably supported. Allow saving a dated report snapshot so later edits do not overwrite earlier final reports. Preserve the project's journal, resource records and evidence regardless of report edits. A completed project remains reopenable and editable with history preserved. Support a portable project archive including selected managed files, metadata and report where feasible, with explicit size/security checks.
+
+## 14. Data model, reliability and integration
+
+Inspect existing project schema and extend it with additive, versioned migrations. Suggested entities: project_domains, project_subcategories, project_journal_entries, project_resource_links, project_experiments, project_test_results, project_versions, project_report_sections and project_report_snapshots; adapt names to existing conventions. Reuse current milestone, session, expense and managed-file tables where possible. Use stable IDs, foreign keys, indexes, timestamps, input validation and transaction-safe writes. Do not create parallel authoritative databases or duplicate project records. Back up before migration, test migration on disposable copies and make reruns safe.
+
+Preserve existing project CRUD, filters, progress, notes, files, backups, restore, PIN protection, Safe Notes isolation, theme engine, and MCP permissions. Extend existing APIs and approved MCP schemas only where needed; all new writes must follow current approval and authorization rules. Keep the desktop fully functional without internet. Do not send private journal contents, datasets or files to external AI services automatically.
+
+## 15. Acceptance tests and implementation report
+
+Implement in manageable phases: classification/migration, adaptive dashboard, journal and milestones, domain-specific records, integrations, report/export, and end-to-end testing. Verify each phase before claiming completion.
+
+Test pure hardware, software, simulation and every combined domain; custom categories; existing project migration; domain switching without data loss; journal editing and file references; inventory and expense linkage without double counting; timer sessions; AI experiment metrics; reports with missing data; PDF/Markdown export; backup/restore; app lock; large files; and Windows installer upgrade. Use example projects in disposable test data only, never seed fake projects into the real workspace. Test empty projects as well as large histories. Validate TypeScript, API tests, production build and actual Electron runtime. Capture screenshots of each adaptive dashboard and a generated report. If packaging is available, build and verify the Windows installer and portable EXE.
+
+Return exact changed files, migration versions, implemented versus deferred features, actual test results, remaining limitations, screenshots and build artifacts. Do not claim a feature works merely because a UI exists or compilation passes. Do not delete or reset user data to resolve implementation problems.
+
+Final design principle: make daily entry as simple as writing a diary, technical details as structured as an engineering laboratory notebook, and the completed project as understandable as a professional engineering report.

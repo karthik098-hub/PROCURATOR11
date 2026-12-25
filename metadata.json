@@ -1,0 +1,6 @@
+{
+  "name": "Procurator",
+  "description": "Local-first personal productivity, academic, knowledge, project, and financial management desktop workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

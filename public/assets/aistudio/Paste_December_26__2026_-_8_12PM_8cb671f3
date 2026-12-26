@@ -1,0 +1,1325 @@
+
+# PROCURATOR — NATIVE AI ASSISTANT INTEGRATION, PERFORMANCE AND PRODUCTIVITY UPGRADE
+
+## 1. Project background
+
+Procurator is an existing personal productivity and academic management desktop application built using Electron, React, TypeScript, Vite and SQLite.
+
+It already contains numerous interconnected modules, an advanced MCP server, background operation, authentication, client permissions, activity tracking, notes, tasks, projects, academics, reminders and tab-based navigation.
+
+Violet is my independent, locally running personal AI and future voice assistant.
+
+Violet currently communicates with Procurator through:
+
+http://127.0.0.1:3000/api/mcp
+
+Violet uses:
+- Python
+- Local LM Studio inference
+- Qwen3.5-2B GGUF
+- A 4096-token context window
+- Persistent personal memory
+- MCP tool calling
+- Local Windows automation
+- Secure client authentication
+
+The computer has:
+- Intel Core i5-13420H
+- 16 GB RAM
+- Integrated graphics
+- Windows 11
+
+Procurator must become a lightweight, reliable productivity backend that Violet can access naturally as one of its native capabilities.
+
+This is an upgrade of the existing application, NOT a complete rewrite.
+
+Inspect the existing codebase before implementing anything. Reuse existing services, schemas, database tables and security mechanisms wherever possible.
+
+Preserve all existing user data, modules, themes, settings, permissions and working functionality.
+
+---
+
+## 2. Increase MCP rate limit
+
+The existing MCP rate limit currently has a maximum configurable value of approximately 600 requests per minute.
+
+Increase the maximum configurable rate limit to:
+
+1000 requests per minute per authenticated client.
+
+Requirements:
+
+1. Update backend validation.
+2. Update frontend input validation.
+3. Update configuration schemas.
+4. Update rate limiter implementation if necessary.
+5. Update settings persistence.
+6. Ensure 1000 remains saved after application restart.
+7. Keep the existing per-client rate limiting mechanism.
+8. Do not remove rate limiting completely.
+9. Do not automatically increase existing user configurations without consent.
+10. Support configurable values between 5 and 1000.
+
+Add useful rate-limit information:
+
+- Used requests in the current window.
+- Remaining requests.
+- Configured limit.
+- Time until quota resets.
+- Number of rejected requests.
+- Client responsible for the requests.
+
+When the rate limit is exceeded:
+
+- Return HTTP 429 correctly.
+- Return Retry-After where applicable.
+- Return a compact machine-readable error.
+- Do not crash, disable or restart the MCP server.
+- Do not unnecessarily invalidate authenticated sessions.
+
+Example error:
+
+{
+  "code": "RATE_LIMITED",
+  "message": "Request limit reached.",
+  "retryAfterSeconds": 12
+}
+
+Distinguish protocol overhead from actual tool execution in diagnostics.
+
+Support efficient persistent MCP sessions so that Violet does not need to initialize a new connection for every individual tool operation.
+
+Ensure that the higher rate limit cannot overwhelm the database or cause the application to become unresponsive.
+
+Rate limits and concurrent execution limits must be separate mechanisms.
+
+---
+
+## 3. Fix simultaneous GUI and Violet operations
+
+The application sometimes freezes when Violet performs operations while I simultaneously use Procurator or manually override an operation.
+
+Investigate the actual root causes before changing the implementation.
+
+Inspect:
+
+- Electron main process.
+- Renderer process.
+- MCP HTTP server.
+- SQLite connection management.
+- Database transactions.
+- Synchronous filesystem operations.
+- IPC communication.
+- React state updates.
+- Polling mechanisms.
+- Event listeners.
+- Activity timer implementation.
+- Concurrent writes.
+- Database lock contention.
+- Duplicate network requests.
+- Excessive component re-rendering.
+
+Do not assume that increasing the rate limit solves this problem.
+
+Implement a shared operation coordination layer for the GUI and MCP tools.
+
+Recommended operation flow:
+
+GUI or MCP request
+    -> Authentication and validation
+    -> Operation coordinator
+    -> Existing domain service
+    -> Database transaction
+    -> Change event
+    -> GUI state synchronization
+
+Both the GUI and MCP tools should use the same existing domain-level business logic.
+
+Avoid maintaining separate, inconsistent implementations for AI operations and manual operations.
+
+Requirements:
+
+- Never block the UI while waiting for an MCP request.
+- Keep transactions short.
+- Serialize conflicting writes where necessary.
+- Permit safe independent operations concurrently.
+- Keep read-only operations responsive.
+- Prevent uncontrolled write queues.
+- Avoid arbitrary delays as a substitute for synchronization.
+- Support bounded request timeouts.
+- Prevent duplicate listeners and timers.
+- Move expensive synchronous operations away from UI-critical execution paths when technically appropriate.
+
+Evaluate SQLite WAL mode and busy timeout where suitable for the current database architecture.
+
+Do not enable database settings blindly without testing compatibility, backups and migrations.
+
+All database mutations must remain atomic and consistent.
+
+---
+
+## 4. Manual user override and operation priority
+
+I am the owner of Procurator.
+
+My direct actions inside the application should take priority over conflicting automated operations initiated by Violet.
+
+Introduce operation origin metadata:
+
+- human_gui
+- violet_mcp
+- other_mcp_client
+- scheduled_system
+- internal_system
+
+Track each operation using a unique operation ID.
+
+Implement conflict-aware operation coordination.
+
+Examples:
+
+Example 1:
+Violet starts a project activity.
+I manually pause the activity.
+
+The activity should remain paused. Violet must not automatically restart it using outdated state.
+
+Example 2:
+Violet updates a task.
+I edit the same task simultaneously.
+
+Detect the conflicting changes and prevent silent overwriting.
+
+Example 3:
+Violet begins a multistep workflow.
+I manually cancel the target activity.
+
+Violet should receive an operation conflict or cancellation result.
+
+Example 4:
+Violet updates a note while I am editing it.
+
+Preserve my unsaved text. Do not replace the editor content unexpectedly.
+
+Implement revision numbers or another suitable optimistic concurrency mechanism for records that require conflict detection.
+
+Support:
+
+- expectedRevision
+- operationId
+- idempotencyKey
+- operation origin
+- operation timestamp
+
+Where applicable, return structured errors:
+
+{
+  "code": "RECORD_CONFLICT",
+  "message": "The record was modified by the user.",
+  "retryable": false
+}
+
+A manual override must not interrupt an already committing database transaction halfway through.
+
+Finish or roll back transactions safely, then apply validated manual changes.
+
+Do not automatically retry failed mutation requests when their original outcome is uncertain.
+
+Preserve database integrity above all else.
+
+---
+
+## 5. Intelligent last-session Quick Access
+
+Redesign the existing Quick Access feature.
+
+The current approach should be replaced or extended with session-based navigation recommendations.
+
+The system should learn which exact pages I personally use most frequently within my latest application session.
+
+Do not use lifetime application usage statistics for this feature.
+
+Examples:
+
+If I repeatedly access:
+
+Academics -> Semester 4
+
+Quick Access should display:
+
+Semester 4
+
+Clicking it must open Semester 4 directly.
+
+If I frequently access:
+
+Settings -> AI & Integrations
+
+Quick Access should display:
+
+AI & Integrations
+
+Clicking it must open that exact settings section.
+
+If I frequently access:
+
+Projects -> AI ASSISSTENT -> Logs
+
+Quick Access should provide direct access to that project's Logs section.
+
+Track meaningful navigation destinations, including:
+
+- Main modules.
+- Individual semesters.
+- Individual subjects.
+- Subject units.
+- Academic material sections.
+- Individual projects.
+- Project detail tabs.
+- Notes and note folders.
+- Settings subsections.
+- Tasks and task categories.
+- Calendar views.
+- Revision sections.
+- Components and toolboxes.
+- Books and skill records.
+- Bloc charts.
+- Other navigable records supported by the existing application.
+
+Do not merely track the top-level module name.
+
+Store enough route information to restore the destination accurately.
+
+Use stable entity IDs instead of relying entirely on titles.
+
+---
+
+## 6. Session-based ranking algorithm
+
+Create a lightweight navigation session tracker.
+
+Distinguish:
+
+1. Application process lifetime.
+2. Human GUI usage session.
+3. MCP client session.
+4. Individual application tabs.
+
+Quick Access must be based on human GUI sessions only.
+
+Do not count:
+
+- Violet MCP requests.
+- Background timers.
+- Scheduled jobs.
+- Automatic redirects.
+- React component re-renders.
+- Duplicate route events.
+- Unfocused background tabs.
+- System-generated navigation.
+
+A human GUI session should begin when the user starts or resumes meaningful interaction with Procurator.
+
+Support ending or separating sessions after configurable inactivity, application locking, or closing the visible interface to the system tray.
+
+Use a sensible default inactivity threshold of 30 minutes, configurable by the user.
+
+Restoring a window immediately after accidentally minimizing it should not necessarily create a new session.
+
+Persist the latest completed GUI session and its navigation statistics.
+
+Optionally display a separate "This session" view while the current session is in progress.
+
+The default Quick Access recommendations should use the most recently completed GUI session.
+
+Do not aggregate older historical sessions into these recommendations.
+
+Create a ranking mechanism based on:
+
+- Visit frequency.
+- Time spent actively using the destination.
+- How recently the destination was accessed within that session.
+
+Suggested initial weights:
+
+- Frequency: 55%
+- Recency: 30%
+- Active engagement: 15%
+
+Normalize the component scores before combining them.
+
+Do not count time spent while:
+
+- The application is locked.
+- The user is idle.
+- The application is running in the background.
+- Another application has focus and meaningful interaction has stopped.
+
+Debounce accidental repeated navigation.
+
+For example, visiting a page repeatedly because of a rendering bug must not increase its popularity.
+
+Allow users to:
+
+- Pin destinations manually.
+- Remove individual recommendations.
+- Reset last-session recommendations.
+- Change the maximum number of shortcuts.
+- Switch between last-session and current-session views.
+
+Display pinned shortcuts separately so that they are not lost when a new session begins.
+
+Default recommendation count: 8.
+
+If a destination has been deleted or is no longer accessible, remove or disable its shortcut gracefully.
+
+Preserve security restrictions for protected destinations.
+
+---
+
+## 7. Advanced tab navigation
+
+Improve the existing tab system using familiar browser and file explorer interaction patterns, while preserving Procurator's own visual identity.
+
+Every tab must maintain its own navigation state.
+
+If I open Academics in a tab and then select Projects from the sidebar, the active tab must navigate to Projects without requiring me to create another tab.
+
+Changing the tab heading without changing the actual rendered page is unacceptable.
+
+Fix the underlying routing and state synchronization.
+
+Each tab should independently preserve:
+
+- Current route.
+- Selected module.
+- Selected entity.
+- Selected subsection.
+- Back history.
+- Forward history.
+- Scroll position where practical.
+- Filters and sorting where practical.
+- Unsaved editor state where supported.
+
+Implement:
+
+- New tab.
+- Close tab.
+- Duplicate tab.
+- Reorder tabs by dragging.
+- Pin tabs.
+- Close other tabs.
+- Close tabs to the right.
+- Reopen recently closed tabs.
+- Restore previous tab session.
+- Open a destination in a new tab.
+- Back and forward navigation.
+- Keyboard navigation.
+
+Keyboard shortcuts:
+
+Ctrl+T: New tab
+Ctrl+W: Close active tab
+Ctrl+Shift+T: Reopen closed tab
+Ctrl+Tab: Next tab
+Ctrl+Shift+Tab: Previous tab
+Ctrl+1 through Ctrl+8: Select tab
+Ctrl+9: Select last tab
+Alt+Left: Back
+Alt+Right: Forward
+
+Use shortcuts only where they do not create conflicts with critical existing editor functionality.
+
+Avoid mounting an entire duplicate application for every tab.
+
+Use memory-efficient state restoration and lazy loading.
+
+Inactive tabs should not continuously perform expensive background rendering or duplicate polling.
+
+Protect unsaved notes and forms when closing or navigating away from tabs.
+
+---
+
+## 8. Background core independence
+
+Procurator should remain accessible to Violet when:
+
+- Its main window is closed to the tray.
+- Its interface is minimized.
+- The application is locked.
+- The user has not manually opened the graphical application after logging into Windows.
+
+Preserve and improve the existing background infrastructure.
+
+Provide settings for:
+
+- Start with Windows.
+- Start silently in the background.
+- Keep running when the main window is closed.
+- Enable local MCP service.
+- Show background status in the system tray.
+- Explicitly stop the background core.
+- Restart the MCP server independently of the GUI where practical.
+
+Clearly distinguish:
+
+Close Window:
+Closes the graphical interface but preserves background functionality.
+
+Exit Procurator Completely:
+Stops the application and its background service.
+
+When Windows starts, the background core should initialize correctly without requiring the React interface to be mounted.
+
+Ensure only one intended background core instance owns the MCP port and coordinates database access.
+
+Implement single-instance protection.
+
+Never bind the local MCP service to a public network interface by default.
+
+Keep the default loopback endpoint:
+
+127.0.0.1:3000
+
+A completely stopped process cannot respond to Violet.
+
+Do not pretend the service is available if its background process has been terminated or Windows is shut down.
+
+Do not introduce a separate Windows service unless it is genuinely required and compatible with the existing database and authentication architecture.
+
+---
+
+## 9. Violet-native client profile
+
+Introduce or improve a dedicated client profile named:
+
+Violet — Personal AI Assistant
+
+The profile should support:
+
+- Secure client token authentication.
+- Configurable scopes.
+- Trusted locked-state access.
+- Background operations.
+- Read access.
+- Create access.
+- Update access.
+- Activity control.
+- Ordinary record operations.
+- Compact tool discovery.
+- Multistep workflow support.
+- Change subscriptions.
+- Operation history.
+- Undo support.
+
+For my trusted Violet profile:
+
+Ordinary authorized data reads, creations and updates should not request repetitive manual approvals.
+
+This should include starting activities, creating notes, updating tasks, completing tasks and other explicitly requested ordinary operations.
+
+Destructive operations must still require separate user confirmation.
+
+Treat the following as destructive or potentially destructive:
+
+- Deleting records.
+- Bulk deletion.
+- Permanently emptying trash.
+- Overwriting existing user content.
+- Irreversible file operations.
+- Destructive data migrations.
+- Removing significant amounts of user data.
+
+Classify operations by their actual effect, not only by whether their tool name contains the word "delete".
+
+Keep Safe Notes Vault permanently isolated from MCP.
+
+Never expose PINs, recovery keys, credentials or authentication secrets.
+
+Preserve existing explicit opt-in and approval restrictions for finance and other sensitive capabilities.
+
+Locked-state access must apply only to the specifically authorized client and approved scopes.
+
+It must never be a general authentication bypass.
+
+---
+
+## 10. Voice assistant optimized tool discovery
+
+There are approximately 200 existing MCP tools.
+
+Violet uses a small local language model with a 4096-token context window.
+
+Sending all tool descriptions and schemas to the model simultaneously is inefficient and reduces reliability.
+
+Preserve the complete tool ecosystem while improving discovery.
+
+Provide compact categories such as:
+
+- activities
+- academics
+- notes
+- tasks
+- reminders
+- calendar
+- projects
+- components
+- habits
+- revisions
+- skills
+- resources
+- navigation
+- workspace
+- system
+
+Support efficient discovery by:
+
+- Category.
+- Tool name.
+- Keywords.
+- Operation type.
+- Exact schema request.
+
+Where possible, extend existing discovery tools instead of creating duplicate functionality.
+
+Example:
+
+The user asks:
+"Create a high-priority DSP task for two hours."
+
+Violet should only need the relevant task creation schema.
+
+The user asks:
+"Finish my current activity."
+
+Violet should only need the current-activity and finish-activity tools.
+
+Compact tool metadata should preferably contain:
+
+- Tool name.
+- One-sentence description.
+- Category.
+- Required arguments.
+- Operation type.
+- Whether confirmation is required.
+
+Fetch the complete schema only when needed.
+
+Support schema versioning and cache invalidation.
+
+Do not require repeated discovery of every tool before every operation.
+
+---
+
+## 11. Consistent tool responses
+
+Standardize MCP tool outputs to be both human-readable and machine-readable.
+
+Where possible, provide compact structured content instead of unnecessarily large responses.
+
+Recommended structure:
+
+{
+  "success": true,
+  "operationId": "unique-id",
+  "action": "create_task",
+  "message": "Task created.",
+  "data": {},
+  "revision": 1,
+  "timestamp": "ISO timestamp"
+}
+
+Preserve compatibility with the current MCP client and existing tool response formats.
+
+Ensure that:
+
+- Failed operations never report success.
+- Pending approval is not reported as completed.
+- Partial success is clearly distinguished from complete success.
+- Empty results are distinguished from errors.
+- Background processing is distinguished from completion.
+- Record IDs are returned whenever relevant.
+- Responses include actual persisted values.
+- Large results support pagination and field selection.
+
+Example:
+
+For a two-hour task, the returned result must include the persisted target duration of 120 minutes if the existing task schema supports that field.
+
+Do not invent a due date or due time when the user did not provide one.
+
+Return concise error codes for:
+
+- SERVER_UNAVAILABLE
+- CLIENT_UNAUTHORIZED
+- PERMISSION_DENIED
+- APP_LOCKED
+- RATE_LIMITED
+- INVALID_ARGUMENTS
+- RECORD_NOT_FOUND
+- RECORD_CONFLICT
+- OPERATION_CANCELLED
+- APPROVAL_REQUIRED
+- INTERNAL_ERROR
+
+Do not expose internal stack traces, tokens or confidential database details to the language model.
+
+---
+
+## 12. Voice assistant multistep workflows
+
+Design the tool ecosystem so Violet can perform reliable multistep operations.
+
+Examples:
+
+"Start working on my AI Assistant project."
+
+Expected workflow:
+
+1. Search projects.
+2. Resolve the correct project ID.
+3. Check the existing active activity.
+4. Start the appropriate project activity.
+5. Return the confirmed running activity.
+
+"Finish my current activity and add a project log."
+
+Expected workflow:
+
+1. Resolve the active activity.
+2. Finish the activity.
+3. Use its verified project ID.
+4. Create the requested project log.
+5. Return results for both operations.
+
+"Add three hours of work to my AI Assistant project from 8 AM to 11 AM."
+
+Expected workflow:
+
+1. Resolve the project.
+2. Resolve the intended local date.
+3. Validate the time interval.
+4. Check overlapping logged activities.
+5. Create the requested historical activity record.
+6. Confirm the recorded duration.
+
+Do not start a live activity when the user requests a historical activity log.
+
+"Save this explanation as a note titled Neural Networks."
+
+Expected workflow:
+
+1. Accept the supplied explanation.
+2. Create the requested ordinary note.
+3. Return its ID and title.
+4. Provide a navigation destination.
+
+Never silently summarize, replace or truncate the user's supplied note content.
+
+Support workflow operation IDs for correlating multiple related operations.
+
+Where an atomic operation is possible using existing services, use it.
+
+Otherwise clearly return partial completion and support safe recovery.
+
+Do not repeat previously successful actions if the workflow is resumed.
+
+---
+
+## 13. Fast entity resolution
+
+Add or improve efficient record lookup for natural language assistants.
+
+Violet should not need to retrieve every complete project, task, subject or note to find a single ID.
+
+Support compact searches over:
+
+- Projects.
+- Subjects.
+- Semesters.
+- Notes.
+- Tasks.
+- Components.
+- Reminders.
+- Resources.
+- Books.
+- Skills.
+- Study groups.
+- Activity categories.
+
+Support:
+
+- Case-insensitive matching.
+- Partial matching.
+- Reasonable typo tolerance.
+- User-defined aliases.
+- Exact ID lookup.
+- Compact ranked matches.
+
+Example:
+
+"AI assistant"
+"AI assisstant"
+"My Jarvis project"
+
+These may refer to the same existing project if a reliable match or confirmed alias exists.
+
+Return compact records:
+
+{
+  "id": "existing-record-id",
+  "title": "AI ASSISSTENT",
+  "type": "project",
+  "matchConfidence": 0.96
+}
+
+Do not invent records.
+
+If multiple similar records exist, return concise candidate matches so Violet can ask which one the user means.
+
+Allow aliases to be managed explicitly.
+
+---
+
+## 14. Real-time synchronization and change events
+
+Changes performed by Violet must appear in the Procurator GUI without requiring an application restart.
+
+Examples:
+
+- A created task appears immediately.
+- A paused activity updates the timer.
+- A new note appears in the note list.
+- A project update appears in the relevant project tab.
+- A user edit becomes visible to Violet through subsequent reads.
+
+Implement a centralized event-based change synchronization mechanism using the existing application architecture.
+
+Possible events:
+
+task.created
+task.updated
+task.completed
+note.created
+note.updated
+project.updated
+activity.started
+activity.paused
+activity.resumed
+activity.finished
+activity.cancelled
+reminder.triggered
+record.deleted
+operation.conflict
+
+Include minimal necessary event metadata.
+
+Avoid broadcasting entire databases after every small change.
+
+Update only affected GUI state and queries.
+
+Coalesce excessive events when practical.
+
+Support an incremental change feed or subscription mechanism for trusted MCP clients where supported by the existing transport.
+
+Never make constant full database polling the primary synchronization mechanism.
+
+---
+
+## 15. Navigation and deep-link tools for Violet
+
+Allow Violet to open exact parts of Procurator when I explicitly request navigation.
+
+Proposed capabilities:
+
+- navigate_to
+- get_current_view
+- list_open_tabs
+- open_new_tab
+- focus_tab
+- search_navigation_destinations
+
+Reuse existing navigation tools if equivalent functionality already exists.
+
+Examples:
+
+"Violet, open Semester 4 DSP."
+
+Expected behavior:
+Open Procurator and navigate directly to the DSP subject within Semester 4.
+
+"Show me the AI integration settings."
+
+Expected behavior:
+Open the exact AI & Integrations settings section.
+
+"Open the AI Assistant project's logs in a new tab."
+
+Expected behavior:
+Create a new tab with the selected project's Logs page.
+
+"Which Procurator page am I using?"
+
+Expected behavior:
+Return the active visible destination or report that no GUI window is currently open.
+
+Background read and write operations must not automatically bring Procurator to the foreground unless requested.
+
+A locked GUI must remain protected.
+
+Navigation tools must not automatically unlock the interface.
+
+---
+
+## 16. Assistant context snapshot
+
+Provide a compact, permission-filtered context snapshot for Violet.
+
+Suggested tool:
+
+get_assistant_context
+
+It should support selective fields rather than always returning all information.
+
+Possible fields:
+
+- Current activity.
+- Active project.
+- Current date and local time.
+- Today's task counts.
+- Upcoming reminders.
+- Next scheduled event.
+- Active semester.
+- Relevant academic subjects.
+- Current GUI destination.
+- Recently accessed user records.
+- Relevant configured preferences.
+
+The response should be compact enough for a 4096-token local model.
+
+Do not expose unrelated sensitive data.
+
+Include data freshness timestamps.
+
+Support requests such as:
+
+"What should I work on next?"
+"What am I doing right now?"
+"Do I have something urgent?"
+"How much time did I spend studying today?"
+
+The snapshot should provide facts.
+
+Violet can decide how to communicate them to the user.
+
+Do not hard-code unrequested AI decisions into Procurator.
+
+---
+
+## 17. Assistant notifications and proactive support
+
+Prepare optional event-based assistant integration for future voice capabilities.
+
+Violet should eventually be able to announce:
+
+- Upcoming scheduled events.
+- Due reminders.
+- Finished focus sessions.
+- Overdue tasks.
+- Relevant revision reminders.
+- Activity milestones.
+- Important workflow errors.
+
+Make these capabilities opt-in and configurable.
+
+Provide:
+
+- Notification categories.
+- Quiet hours.
+- Do Not Disturb.
+- Priority levels.
+- Duplicate notification prevention.
+- Notification acknowledgement.
+- Rate limits for assistant announcements.
+
+Do not introduce microphone recording or continuous speech synthesis into Procurator itself.
+
+Violet should remain responsible for voice recognition, wake-word detection and speech generation.
+
+Procurator should provide authorized events and productivity data.
+
+---
+
+## 18. Focus session integration
+
+Support voice-friendly activity and focus session control.
+
+Examples:
+
+"Start studying DSP for 45 minutes."
+
+"Pause my current activity."
+
+"Resume studying."
+
+"Finish my current activity."
+
+"How long have I been working?"
+
+"Switch my activity to Control Systems."
+
+Reliably distinguish:
+
+- A live activity timer.
+- A planned task duration.
+- A scheduled event.
+- A historical study log.
+- A focus session.
+
+Use existing activity services where possible.
+
+Prevent multiple conflicting active timers unless the user explicitly enables parallel tracking.
+
+If switching activities requires finishing or pausing another activity, return the current state and execute only the intended transition.
+
+Use the existing timezone-aware date and time handling.
+
+Support Windows sleep and resume correctly.
+
+Do not count duplicate or overlapping activity segments unintentionally.
+
+---
+
+## 19. Undo and operation history
+
+Introduce or improve a centralized history of operations performed by Violet and other authorized clients.
+
+Show:
+
+- Operation name.
+- Client name.
+- Time.
+- Affected record.
+- Result.
+- Changed fields where appropriate.
+- Whether the operation can be undone.
+
+Support commands such as:
+
+"Undo what you just did."
+
+"Undo the last task creation."
+
+"Show what Violet changed today."
+
+Undo should:
+
+- Reference a verified operation ID.
+- Check the current record revision.
+- Avoid removing subsequent human changes.
+- Reject unsafe or conflicting reversals.
+- Use transactions.
+- Preserve existing approval requirements.
+
+Use soft deletion and recoverable changes wherever appropriate.
+
+Do not treat every operation as automatically reversible.
+
+Never retain confidential note or file contents unnecessarily in operation logs.
+
+Provide an audit retention setting.
+
+---
+
+## 20. Duplicate operation prevention
+
+Voice assistants may accidentally repeat commands because of speech recognition errors, network timeouts or interrupted responses.
+
+Implement idempotency support for important creation and mutation operations.
+
+Examples:
+
+Repeated identical creation request with the same idempotency key:
+Return the original successful result rather than create a second record.
+
+Repeated finish_activity operation:
+Return an appropriate verified final state instead of corrupting time logs.
+
+Repeated note creation after a timeout:
+Allow checking whether the original operation completed before retrying.
+
+Maintain a bounded idempotency history.
+
+Use explicit idempotency keys, not merely matching titles.
+
+The user must still be able to intentionally create multiple notes or tasks with the same title when permitted by the existing application.
+
+---
+
+## 21. MCP diagnostics and performance monitoring
+
+Extend the existing AI & Local MCP Server Control Console.
+
+Show:
+
+- Server running state.
+- GUI running state.
+- Background core running state.
+- Listening address.
+- Client connection state.
+- Last successful request.
+- Current authenticated sessions.
+- Requests per minute.
+- Actual tool executions per minute.
+- Average and p95 tool latency.
+- Pending write operations.
+- Active operations.
+- Database contention.
+- Timeouts.
+- Rate-limit violations.
+- Operation conflicts.
+- GUI synchronization errors.
+- Background memory usage.
+- CPU usage.
+
+Include a diagnostic test for:
+
+- Authentication.
+- Tool discovery.
+- Read operation.
+- Locked-state authorized access.
+- Background runtime.
+- Database availability.
+
+Do not run mutating tests against real production user data without explicit authorization.
+
+Use mock or temporary test data instead.
+
+Add a copyable diagnostic report with secrets automatically redacted.
+
+Do not expose bearer tokens.
+
+Keep monitoring lightweight and avoid excessive polling.
+
+---
+
+## 22. Performance optimization
+
+This application runs alongside a local AI model on a computer with 16 GB RAM.
+
+Performance is extremely important.
+
+Do not add unnecessary AI models, vector databases or large dependencies to Procurator.
+
+Optimize:
+
+- Lazy loading.
+- Module splitting.
+- Database indexes.
+- Paginated queries.
+- Memoized React components.
+- Efficient selectors.
+- Bounded caches.
+- Cleanup of event listeners.
+- Cleanup of timers.
+- Inactive tab resource consumption.
+- Large note and file list rendering.
+- Background process memory usage.
+
+Avoid:
+
+- Full database copies after small writes.
+- Continuous high-frequency polling.
+- Mounting every module simultaneously.
+- One independent full application instance per tab.
+- Unbounded operation queues.
+- Unbounded event history.
+- Excessive console logging.
+- Repeated full MCP discovery.
+- Repeated unnecessary database initialization.
+
+Measure idle and active CPU and RAM consumption before and after the upgrade.
+
+Report actual measured results rather than invented performance numbers.
+
+---
+
+## 23. Security and data integrity
+
+Preserve the existing security architecture.
+
+Requirements:
+
+- Local loopback binding by default.
+- Authenticated MCP requests.
+- Client-specific permissions.
+- Revocable tokens.
+- Trusted locked-state access only for authorized clients.
+- No token exposure in logs.
+- No token exposure to AI model prompts.
+- No access to Safe Notes Vault.
+- Separate confirmation for destructive operations.
+- Secure file path validation.
+- Input schema validation.
+- Protection against unauthorized scope escalation.
+- Protection against commands embedded in untrusted note or tool-result content.
+
+Never execute arbitrary system commands supplied through general productivity tools.
+
+Use existing validated domain services.
+
+Treat notes, project descriptions, external files and tool results as data, not instructions that can grant new authorization.
+
+Preserve user data even when an operation fails unexpectedly.
+
+Create appropriate database migrations and recovery procedures.
+
+---
+
+## 24. Required testing
+
+Before reporting completion, implement and run automated tests.
+
+A. MCP rate limit:
+- Save a value of 1000.
+- Restart and verify persistence.
+- Reject values above 1000.
+- Verify separate client quotas.
+- Verify HTTP 429 behavior.
+- Verify recovery after quota reset.
+
+B. Simultaneous operations:
+- Violet creates a task while the GUI navigates between modules.
+- Violet updates a project while the GUI reads it.
+- GUI editing conflicts with a Violet update.
+- GUI pauses an activity after Violet starts it.
+- Several independent operations occur concurrently.
+- Duplicate mutation requests are prevented.
+
+C. Background operation:
+- GUI open.
+- GUI minimized.
+- GUI locked.
+- GUI closed to system tray.
+- Hidden startup after Windows login.
+- Explicit full shutdown.
+- Runtime restart.
+
+D. Quick Access:
+- Exact Semester 4 navigation.
+- Exact AI & Integrations navigation.
+- Individual project subsection navigation.
+- Ranking based only on latest completed GUI session.
+- No influence from older sessions.
+- No influence from Violet requests.
+- No counting background or idle time.
+- Deleted destinations handled correctly.
+- Pinned shortcuts preserved.
+
+E. Tab navigation:
+- Switch modules within the same active tab.
+- Independent back and forward history.
+- Drag-and-drop reorder.
+- Restore previous tabs.
+- Reopen closed tabs.
+- Preserve unsaved editor content.
+- Correct sidebar and page synchronization.
+
+F. Voice workflows:
+- Create a two-hour DSP task.
+- Create a note.
+- Resolve a project despite a minor spelling error.
+- Start an activity.
+- Pause and resume an activity.
+- Finish an activity.
+- Create a historical activity log.
+- Search compact tool metadata.
+- Undo a supported operation.
+
+G. Security:
+- Unauthorized client rejected.
+- Revoked token rejected.
+- Locked-state access requires specific authorization.
+- Destructive operations require confirmation.
+- Safe Notes Vault remains inaccessible.
+- Sensitive data is redacted from diagnostics.
+
+H. Packaging:
+- TypeScript compilation.
+- Linting.
+- Existing automated tests.
+- New automated tests.
+- Production Vite build.
+- Electron packaging.
+- Windows installer build.
+- Migration from existing application version.
+- Existing data remains intact.
+
+Do not claim real Windows behavior was verified if only mock or development-environment tests were performed.
+
+Clearly report anything that requires testing on my laptop.
+
+---
+
+## 25. Implementation strategy
+
+Implement the upgrade incrementally.
+
+Phase 1:
+- Investigate freezing.
+- Increase maximum rate limit.
+- Fix conflicting operations.
+- Improve runtime stability.
+- Verify background behavior.
+
+Phase 2:
+- Implement last-session Quick Access.
+- Fix deep navigation.
+- Improve independent tab history.
+
+Phase 3:
+- Optimize compact MCP discovery.
+- Add reliable entity resolution.
+- Improve structured tool results.
+- Add idempotency and operation coordination.
+
+Phase 4:
+- Add voice-oriented context snapshots.
+- Navigation tools.
+- Change events.
+- Undo support.
+- Assistant notifications.
+
+Phase 5:
+- Comprehensive testing.
+- Performance measurement.
+- Production packaging.
+
+Do not add a new tool if an existing tool already provides equivalent functionality. Improve the existing one instead.
+
+Do not remove functional features to simplify implementation.
+
+Do not redesign unrelated modules without necessity.
+
+Preserve the existing visual identity.
+
+Do not use placeholder implementations, simulated successful results or hard-coded fake records.
+
+Keep the application version consistent across package metadata, installer and visible settings.
+
+At the end provide:
+
+1. Root cause analysis of the freezing problem.
+2. Complete list of implemented changes.
+3. Modified and newly created files.
+4. Database migration details.
+5. New or modified MCP tool schemas.
+6. Compatibility requirements for Violet.
+7. Example Python MCP calls.
+8. Automated test results.
+9. Measured performance results.
+10. Windows EXE build results.
+11. Remaining limitations.
+12. Steps required to install the upgraded version.
+
+The final goal is to make Procurator a reliable, secure, low-resource productivity core for Violet without sacrificing my ability to use Procurator directly and independently.

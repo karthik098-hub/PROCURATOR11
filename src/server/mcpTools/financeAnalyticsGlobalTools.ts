@@ -22,6 +22,7 @@ import {
   isVaultEntityId,
 } from '../integrationService';
 import { McpAuthError, type AuthenticatedMcpClient } from '../mcpAuthService';
+import { OperationConflictError } from '../operationCoordinator';
 import { buildFileTools } from './fileTools';
 import { buildKnowledgeTools } from './knowledgeTools';
 import { buildPlanningTools } from './planningTools';
@@ -36,6 +37,7 @@ import {
 } from './types';
 import { buildWorkspaceTools } from './workspaceTools';
 import { buildVioletAssistantTools } from './violetAssistantTools';
+import { buildVioletNativeTools } from './violetNativeTools';
 
 const BIN_TO_MCP_MODULE: Record<string, string> = {
   task: 'tasks',
@@ -1051,19 +1053,28 @@ export function buildFinanceAnalyticsGlobalTools(rt: McpToolRuntime): McpToolDef
     {
       name: 'undo_mcp_change',
       title: 'Undo Reversible Workspace Change',
-      description: 'Revert a reversible change_history record (such as a file rename/move/copy or soft deletion) while preserving Vault isolation.',
+      description:
+        'Safely revert a reversible change_history record by historyId or operationId. Refuses to overwrite subsequent manual edits made by the user.',
       module: 'global',
       action: 'restore',
       inputShape: {
         historyId: z.string().optional(),
+        operationId: z.string().optional(),
       },
       handler: async (args, ctx) => {
-        const targetId = args.historyId ? String(args.historyId) : null;
-        const row = targetId
-          ? (rt.db.prepare('SELECT * FROM change_history WHERE id = ?').get(targetId) as Record<string, unknown> | undefined)
-          : (rt.db
-              .prepare('SELECT * FROM change_history WHERE reversible = 1 AND undone = 0 ORDER BY created_at DESC LIMIT 1')
-              .get() as Record<string, unknown> | undefined);
+        const targetHistoryId = args.historyId ? String(args.historyId) : null;
+        const targetOpId = args.operationId ? String(args.operationId) : null;
+        const row = targetHistoryId
+          ? (rt.db.prepare('SELECT * FROM change_history WHERE id = ?').get(targetHistoryId) as
+              | Record<string, unknown>
+              | undefined)
+          : targetOpId
+            ? (rt.db
+                .prepare('SELECT * FROM change_history WHERE operation_id = ? ORDER BY created_at DESC LIMIT 1')
+                .get(targetOpId) as Record<string, unknown> | undefined)
+            : (rt.db
+                .prepare('SELECT * FROM change_history WHERE reversible = 1 AND undone = 0 ORDER BY created_at DESC LIMIT 1')
+                .get() as Record<string, unknown> | undefined);
 
         if (!row) {
           throw new McpAuthError(404, 'NOT_FOUND', 'No reversible un-undone change history record found.');
@@ -1080,13 +1091,54 @@ export function buildFinanceAnalyticsGlobalTools(rt: McpToolRuntime): McpToolDef
           throw new McpAuthError(403, 'FINANCE_OPT_IN_REQUIRED', 'Finance opt-in is required to undo Finance changes.');
         }
 
+        // Refuse to undo if the user manually modified this exact record AFTER the target operation!
+        if (entityId && row.created_at) {
+          const newerHumanChange = rt.db
+            .prepare(
+              `SELECT id, summary FROM change_history
+               WHERE entity_type = ? AND entity_id = ? AND created_at > ? AND COALESCE(origin, 'human_gui') = 'human_gui'
+               LIMIT 1`
+            )
+            .get(entityType, entityId, String(row.created_at)) as { id: string; summary: string } | undefined;
+          if (newerHumanChange) {
+            throw new OperationConflictError(
+              'The record was modified by the user after this operation and cannot be automatically undone.',
+              { status: 409, code: 'RECORD_CONFLICT', retryable: false, currentRevision: 0, lastOrigin: 'human_gui' }
+            );
+          }
+
+          const entityTableMap: Record<string, string> = { task: 'tasks', project: 'projects', note: 'notes' };
+          const tableName = entityTableMap[entityType];
+          if (tableName && row.operation_id) {
+            const liveRow = rt.db
+              .prepare(`SELECT last_origin, last_operation_id, revision FROM ${tableName} WHERE id = ?`)
+              .get(entityId) as { last_origin?: string | null; last_operation_id?: string | null; revision?: number } | undefined;
+            if (
+              liveRow &&
+              liveRow.last_origin === 'human_gui' &&
+              liveRow.last_operation_id !== String(row.operation_id)
+            ) {
+              throw new OperationConflictError(
+                'The record was modified by the user after this operation and cannot be automatically undone.',
+                {
+                  status: 409,
+                  code: 'RECORD_CONFLICT',
+                  retryable: false,
+                  currentRevision: Number(liveRow.revision ?? 1),
+                  lastOrigin: 'human_gui',
+                }
+              );
+            }
+          }
+        }
+
         const res = executeHistoryUndo(rt.db, String(row.id), BIN_TABLE_MAP);
         if (!res.ok) {
           const fail = res as { ok: false; status: number; error: string; message: string };
           throw new McpAuthError(fail.status, fail.error, fail.message);
         }
         return {
-          data: { undone: true, historyId: String(row.id), message: res.message, summary: String(row.summary || '') },
+          data: { undone: true, historyId: String(row.id), operationId: row.operation_id || null, message: res.message, summary: String(row.summary || '') },
           affectedIds: entityId ? [entityId] : [],
           auditSummary: `Undid change "${String(row.summary || row.id)}": ${res.message}`,
         };
@@ -1129,6 +1181,7 @@ export function createAllMcpTools(rt: McpToolRuntime): McpToolDefinition[] {
     ...buildFileTools(rt),
     ...buildWorkspaceTools(rt),
     ...buildFinanceAnalyticsGlobalTools(rt),
+    ...buildVioletNativeTools(rt),
   ];
   const violetTools = buildVioletAssistantTools(rt, () => combined);
   combined.push(...violetTools);

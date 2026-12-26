@@ -671,7 +671,13 @@ export interface RecentColor {
   usedAt: string;
 }
 
-export type QuickAccessMode = 'most_used' | 'recently_used' | 'pinned_only' | 'hybrid';
+export type QuickAccessMode =
+  | 'last_session'
+  | 'current_session'
+  | 'most_used'
+  | 'recently_used'
+  | 'pinned_only'
+  | 'hybrid';
 
 export type QuickAccessWindow = 7 | 30 | 90 | 'all';
 
@@ -702,6 +708,20 @@ export interface QuickAccessPreferences {
   trackExactPages: boolean;
   paused: boolean;
   excludedModules: ModuleId[];
+  maxShortcuts?: number;
+  sessionInactivityMinutes?: number;
+}
+
+export interface SessionQuickAccessResponse {
+  view: 'last_session' | 'current_session';
+  maxShortcuts: number;
+  sessionInactivityMinutes: number;
+  activeSessionId: string | null;
+  sourceSessionId: string | null;
+  sourceSessionStartedAt: string | null;
+  sourceSessionEndedAt: string | null;
+  pinned: QuickAccessEntry[];
+  recommendations: Array<QuickAccessEntry & { activeEngagementSec?: number; sessionScore?: number }>;
 }
 
 export interface QuickAccessFallbackTarget {

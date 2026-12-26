@@ -36,6 +36,7 @@ import {
   upsertTaskOccurrenceState,
 } from '../integrationService';
 import { McpAuthError } from '../mcpAuthService';
+import { globalOperationCoordinator } from '../operationCoordinator';
 import {
   clampLimit,
   clampOffset,
@@ -98,6 +99,8 @@ function mapTask(r: Record<string, unknown>) {
   const mapped = mapTaskRow(r);
   return {
     ...mapped,
+    revision: Number(r.revision ?? 1),
+    lastOrigin: r.last_origin ? String(r.last_origin) : 'human_gui',
     recurrenceSummary: describeRecurrence(taskToRecurrenceShape(mapped)),
   };
 }
@@ -465,11 +468,13 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
         repeatEndCount: z.number().int().min(1).max(5000).nullable().optional(),
         paused: z.boolean().optional(),
         targetDurationMin: z.number().int().min(1).max(1440).nullable().optional(),
+        durationMinutes: z.number().int().min(1).max(1440).nullable().optional(),
+        estimatedMinutes: z.number().int().min(1).max(1440).nullable().optional(),
         linkedModule: z.string().max(60).nullable().optional(),
         linkedEntityId: z.string().max(120).nullable().optional(),
         idempotencyKey: z.string().max(120).optional(),
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const idemKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
         const cached = getIdempotentResponse(rt.db, idemKey, 'MCP:create_task');
         if (cached) return { data: cached.payload };
@@ -495,15 +500,18 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
         const repeatEndDate = args.repeatEndDate ? String(args.repeatEndDate) : null;
         const repeatEndCount =
           args.repeatEndCount !== undefined && args.repeatEndCount !== null ? Number(args.repeatEndCount) : null;
+        const rawDuration = args.targetDurationMin ?? args.durationMinutes ?? args.estimatedMinutes;
         const targetDurationMin =
-          args.targetDurationMin !== undefined && args.targetDurationMin !== null
-            ? Math.max(1, Math.round(Number(args.targetDurationMin)))
+          rawDuration !== undefined && rawDuration !== null
+            ? Math.max(1, Math.round(Number(rawDuration)))
             : null;
         const category = args.category ? String(args.category).trim() || 'General' : 'General';
         const paused = args.paused ? 1 : 0;
 
         const id = newId();
         const ts = nowIso();
+        const origin = ctx.origin || 'violet_mcp';
+        const operationId = ctx.operationId || null;
         let created: ReturnType<typeof mapTask>;
         rt.db.exec('BEGIN;');
         try {
@@ -513,8 +521,8 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
                 id, title, description, priority, due_date, due_time, completed, completed_at,
                 linked_module, linked_entity_id, recurrence, recurrence_config_json,
                 repeat_end_type, repeat_end_date, repeat_end_count, paused, target_duration_min,
-                category, created_at, updated_at, deleted_at
-              ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+                category, revision, last_origin, last_operation_id, created_at, updated_at, deleted_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, NULL)`
             )
             .run(
               id,
@@ -533,6 +541,8 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
               paused,
               targetDurationMin,
               category,
+              origin,
+              operationId,
               ts,
               ts
             );
@@ -572,13 +582,34 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
         scope: z.enum(['series', 'occurrence']).optional(),
         occurrenceKey: z.string().max(40).optional(),
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const id = String(args.id);
         const existing = rt.db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(id) as
           | Record<string, unknown>
           | undefined;
         if (!existing) throw new McpAuthError(404, 'NOT_FOUND', 'Task not found.');
+        const currentRevision = Number(existing.revision ?? 1);
+        const lastOrigin = (existing.last_origin ? String(existing.last_origin) : 'human_gui') as
+          | 'human_gui'
+          | 'violet_mcp'
+          | 'other_mcp_client'
+          | 'scheduled_system'
+          | 'internal_system';
+        if (args.expectedRevision !== undefined) {
+          globalOperationCoordinator.assertRevision({
+            module: 'tasks',
+            entityType: 'task',
+            entityId: id,
+            expectedRevision: Number(args.expectedRevision),
+            currentRevision,
+            lastOrigin,
+            origin: ctx.origin || 'violet_mcp',
+            operationId: ctx.operationId || newId(),
+          });
+        }
         const ts = nowIso();
+        const origin = ctx.origin || 'violet_mcp';
+        const operationId = ctx.operationId || null;
 
         if (args.scope === 'occurrence' && args.occurrenceKey) {
           const occKey = String(args.occurrenceKey);
@@ -591,6 +622,9 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
             rescheduledAt: ts,
             nowIsoStr: ts,
           });
+          rt.db
+            .prepare('UPDATE tasks SET revision = COALESCE(revision, 1) + 1, last_origin = ?, last_operation_id = ?, updated_at = ? WHERE id = ?')
+            .run(origin, operationId, ts, id);
           const updated = mapTask(rt.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as Record<string, unknown>);
           rt.auth.bumpRevision();
           return { data: updated, affectedIds: [id], auditSummary: `Rescheduled task occurrence ${occKey}` };
@@ -646,7 +680,7 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
                SET title = ?, description = ?, priority = ?, due_date = ?, due_time = ?,
                    recurrence = ?, recurrence_config_json = ?, repeat_end_type = ?,
                    repeat_end_date = ?, repeat_end_count = ?, paused = ?, target_duration_min = ?,
-                   category = ?, updated_at = ?
+                   category = ?, revision = COALESCE(revision, 1) + 1, last_origin = ?, last_operation_id = ?, updated_at = ?
                WHERE id = ?`
             )
             .run(
@@ -663,6 +697,8 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
               nextPaused,
               nextTargetDurationMin,
               nextCategory,
+              origin,
+              operationId,
               ts,
               id
             );
@@ -692,12 +728,29 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
         completed: z.boolean().optional(),
         actualDurationMin: z.number().int().min(1).max(1440).optional(),
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         const id = String(args.id);
         const existing = rt.db.prepare('SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL').get(id) as
           | Record<string, unknown>
           | undefined;
         if (!existing) throw new McpAuthError(404, 'NOT_FOUND', 'Task not found.');
+        if (args.expectedRevision !== undefined) {
+          globalOperationCoordinator.assertRevision({
+            module: 'tasks',
+            entityType: 'task',
+            entityId: id,
+            expectedRevision: Number(args.expectedRevision),
+            currentRevision: Number(existing.revision ?? 1),
+            lastOrigin: (existing.last_origin ? String(existing.last_origin) : 'human_gui') as
+              | 'human_gui'
+              | 'violet_mcp'
+              | 'other_mcp_client'
+              | 'scheduled_system'
+              | 'internal_system',
+            origin: ctx.origin || 'violet_mcp',
+            operationId: ctx.operationId || newId(),
+          });
+        }
         const completed = args.completed !== false;
         const isRecurring = String(existing.recurrence || 'once') !== 'once';
         if (!isRecurring && completed && Boolean(existing.completed)) {
@@ -706,6 +759,8 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
         const fallbackKey = `${String(existing.due_date || todayLocalDate())}T${String(existing.due_time || '09:00')}`;
         const occKey = args.occurrenceKey ? String(args.occurrenceKey) : fallbackKey;
         const ts = nowIso();
+        const origin = ctx.origin || 'violet_mcp';
+        const operationId = ctx.operationId || null;
         rt.db.exec('BEGIN;');
         try {
           upsertTaskOccurrenceState(rt.db, existing, occKey, {
@@ -716,12 +771,11 @@ export function buildPlanningTools(rt: McpToolRuntime): McpToolDefinition[] {
             nowIsoStr: ts,
           });
           if (!isRecurring) {
-            rt.db.prepare('UPDATE tasks SET completed = ?, completed_at = ?, updated_at = ? WHERE id = ?').run(
-              completed ? 1 : 0,
-              completed ? ts : null,
-              ts,
-              id
-            );
+            rt.db
+              .prepare(
+                'UPDATE tasks SET completed = ?, completed_at = ?, revision = COALESCE(revision, 1) + 1, last_origin = ?, last_operation_id = ?, updated_at = ? WHERE id = ?'
+              )
+              .run(completed ? 1 : 0, completed ? ts : null, origin, operationId, ts, id);
             syncRemindersOnTaskCompletionChange(rt.db, id, completed, Date.now());
           }
           rt.db.exec('COMMIT;');

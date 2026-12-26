@@ -1,5 +1,8 @@
 export type McpTransportKind = 'streamable_http' | 'stdio' | 'in_memory';
 
+export const MCP_RATE_LIMIT_MIN = 5;
+export const MCP_RATE_LIMIT_MAX = 1000;
+
 export type McpPermissionPreset =
   | 'no_access'
   | 'read_only'
@@ -464,6 +467,18 @@ export interface McpServerStatusPayload {
   toolCountTotal: number;
 }
 
+export interface McpClientRateLimitStatus {
+  clientId: string;
+  clientName: string;
+  used: number;
+  remaining: number;
+  limit: number;
+  resetInSeconds: number;
+  rejectedCount: number;
+  protocolRequestsPerMin: number;
+  toolExecutionsPerMin: number;
+}
+
 export interface McpDiagnosticsPayload {
   serverStatus: McpServerStatusPayload['runtimeState'];
   httpEndpointUrl: string;
@@ -474,7 +489,32 @@ export interface McpDiagnosticsPayload {
   lastRequestStatus: 'ok' | 'error' | null;
   lastRequestTool: string | null;
   avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
   totalRequestsRecorded: number;
+  requestsPerMin: number;
+  toolExecutionsPerMin: number;
+  rateLimitViolations: number;
+  rateLimitStatusByClient: McpClientRateLimitStatus[];
+  coordinator: {
+    activeOperations: number;
+    pendingWrites: number;
+    contentionCount: number;
+    timeoutCount: number;
+    conflictCount: number;
+    guiSyncErrors: number;
+    guiConnected: boolean;
+    windowVisible: boolean;
+  };
+  runtime: {
+    backgroundCoreRunning: boolean;
+    guiRunning: boolean;
+    listeningAddress: string;
+    activeSessionsCount: number;
+    rssMb: number;
+    heapUsedMb: number;
+    cpuPercent: number;
+    uptimeSec: number;
+  };
   recentErrors: Array<{
     timestamp: string;
     code: string;

@@ -4,19 +4,35 @@ import { z } from 'zod';
 import { todayLocalDate } from '../shared/domainLogic';
 import { isHardExcludedTarget, type McpModuleId, type McpTransportKind } from '../shared/mcpTypes';
 import { loadAuthoritativeAnalyticsDashboard } from './analyticsLoader';
-import { newId } from './db';
+import { newId, nowIso } from './db';
 import { isVaultEntityId } from './integrationService';
 import { MCP_SERVER_VERSION, McpAuthError, type AuthenticatedMcpClient } from './mcpAuthService';
+import {
+  globalOperationCoordinator,
+  hashCanonicalArgs,
+  OperationConflictError,
+  type OperationOrigin,
+  type WorkspaceChangeEventType,
+} from './operationCoordinator';
 import { resolveToolCategory, type McpToolDefinition, type McpToolRuntime } from './mcpTools/types';
 
 export function buildStrictToolObject(tool: McpToolDefinition) {
-  const shape: z.ZodRawShape = tool.requiresApproval
-    ? {
-        ...tool.inputShape,
-        approvalId: tool.inputShape.approvalId || z.string().max(120).optional(),
-        approvalNonce: tool.inputShape.approvalNonce || z.string().max(120).optional(),
-      }
-    : tool.inputShape;
+  let shape: z.ZodRawShape = { ...tool.inputShape };
+  if (tool.requiresApproval) {
+    shape = {
+      ...shape,
+      approvalId: shape.approvalId || z.string().max(120).optional(),
+      approvalNonce: shape.approvalNonce || z.string().max(120).optional(),
+    };
+  }
+  if (!tool.readOnlyHint) {
+    shape = {
+      ...shape,
+      idempotencyKey: shape.idempotencyKey || z.string().max(160).optional(),
+      expectedRevision: shape.expectedRevision || z.number().int().min(1).optional(),
+      workflowId: shape.workflowId || z.string().max(120).optional(),
+    };
+  }
   return z.object(shape).strict();
 }
 
@@ -32,6 +48,122 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function resolveClientOrigin(client: AuthenticatedMcpClient): OperationOrigin {
+  return client.name.toLowerCase().includes('violet') ? 'violet_mcp' : 'other_mcp_client';
+}
+
+function deriveLockKey(tool: McpToolDefinition, args: Record<string, unknown>): string {
+  if (tool.module === 'sessions') return 'sessions:active';
+  const targetId =
+    (typeof args.id === 'string' && args.id) ||
+    (typeof args.noteId === 'string' && args.noteId) ||
+    (typeof args.projectId === 'string' && args.projectId) ||
+    (typeof args.taskId === 'string' && args.taskId) ||
+    (typeof args.subjectId === 'string' && args.subjectId) ||
+    (typeof args.reminderId === 'string' && args.reminderId) ||
+    (typeof args.fileId === 'string' && args.fileId) ||
+    '';
+  if (targetId) return `${tool.module}:${targetId}`;
+  return `${tool.module}:${tool.action}`;
+}
+
+function mapToolToChangeEventType(tool: McpToolDefinition): WorkspaceChangeEventType {
+  if (tool.name === 'start_activity' || tool.name === 'switch_activity') return 'activity.started';
+  if (tool.name === 'pause_activity') return 'activity.paused';
+  if (tool.name === 'resume_activity') return 'activity.resumed';
+  if (tool.name === 'finish_activity') return 'activity.finished';
+  if (tool.name === 'log_historical_activity') return 'activity.logged';
+  if (tool.name === 'navigate_to' || tool.name === 'open_new_tab' || tool.name === 'focus_tab') {
+    return 'navigation.requested';
+  }
+  if (tool.module === 'tasks') {
+    if (tool.action === 'create') return 'task.created';
+    if (tool.action === 'complete') return 'task.completed';
+    if (tool.action === 'delete') return 'task.deleted';
+    return 'task.updated';
+  }
+  if (tool.module === 'notes') {
+    if (tool.action === 'create') return 'note.created';
+    if (tool.action === 'delete') return 'note.deleted';
+    return 'note.updated';
+  }
+  if (tool.module === 'projects') {
+    if (tool.action === 'create') return 'project.created';
+    if (tool.action === 'delete') return 'project.deleted';
+    return 'project.updated';
+  }
+  if (tool.module === 'reminders') {
+    if (tool.action === 'create') return 'reminder.created';
+    if (tool.action === 'delete') return 'reminder.deleted';
+    return 'reminder.updated';
+  }
+  if (tool.module === 'study_hub') return 'study_hub.updated';
+  if (tool.module === 'inventory') return 'inventory.updated';
+  if (tool.module === 'finance') return 'finance.updated';
+  return 'workspace.updated';
+}
+
+function normalizeStandardErrorCode(rawCode: string, status?: number): string {
+  switch (rawCode) {
+    case 'SERVER_DISABLED':
+    case 'SERVER_UNAVAILABLE':
+      return 'SERVER_UNAVAILABLE';
+    case 'UNAUTHORIZED':
+    case 'CLIENT_UNAUTHORIZED':
+      return 'CLIENT_UNAUTHORIZED';
+    case 'FORBIDDEN':
+    case 'PERMISSION_DENIED':
+    case 'SCOPE_DENIED':
+    case 'FINANCE_OPT_IN_REQUIRED':
+      return 'PERMISSION_DENIED';
+    case 'APP_LOCKED':
+      return 'APP_LOCKED';
+    case 'RATE_LIMITED':
+      return 'RATE_LIMITED';
+    case 'VALIDATION':
+    case 'INVALID_ARGUMENTS':
+    case 'INVALID_URL':
+    case 'USER_INTENT_REQUIRED':
+      return 'INVALID_ARGUMENTS';
+    case 'NOT_FOUND':
+    case 'RECORD_NOT_FOUND':
+      return 'RECORD_NOT_FOUND';
+    case 'RECORD_CONFLICT':
+    case 'REVISION_CONFLICT':
+    case 'STALE_RECORD':
+    case 'CONFLICT':
+      return 'RECORD_CONFLICT';
+    case 'OPERATION_CANCELLED':
+      return 'OPERATION_CANCELLED';
+    case 'APPROVAL_REQUIRED':
+      return 'APPROVAL_REQUIRED';
+    case 'VAULT_ISOLATION':
+      return 'VAULT_ISOLATION';
+    default:
+      if (status === 401) return 'CLIENT_UNAUTHORIZED';
+      if (status === 403) return 'PERMISSION_DENIED';
+      if (status === 404) return 'RECORD_NOT_FOUND';
+      if (status === 409) return 'RECORD_CONFLICT';
+      if (status === 423) return 'APP_LOCKED';
+      if (status === 429) return 'RATE_LIMITED';
+      if (status === 400) return 'INVALID_ARGUMENTS';
+      return rawCode || 'INTERNAL_ERROR';
+  }
+}
+
+function extractRevisionFromPayload(data: unknown): number | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.revision === 'number') return obj.revision;
+  for (const key of ['note', 'task', 'project', 'activity', 'session']) {
+    const nested = obj[key];
+    if (nested && typeof nested === 'object' && typeof (nested as Record<string, unknown>).revision === 'number') {
+      return (nested as Record<string, unknown>).revision as number;
+    }
+  }
+  return undefined;
 }
 
 export function isToolPermittedForClient(
@@ -106,12 +238,13 @@ export function createScopedMcpServer(params: {
       async (args) => {
         const startMs = Date.now();
         const requestId = newId();
+        const operationId = newId();
         const sessionId = getSessionId();
         let freshClient = client;
 
         try {
           freshClient = rt.auth.assertServerAndClientReady(client);
-          rt.auth.checkRateLimit(freshClient.id);
+          rt.auth.checkRateLimit(freshClient.id, { kind: 'tool' });
 
           if (!tool.anyAuthenticatedClient) {
             rt.auth.assertAuthorized(freshClient, tool.module, tool.action);
@@ -129,22 +262,90 @@ export function createScopedMcpServer(params: {
             }
           }
 
-          const result = await tool.handler(
-            (args || {}) as Record<string, unknown>,
-            {
-              client: freshClient,
-              sessionId,
-              transport: transportKind,
-              requestId,
-            },
-            rt
-          );
+          const toolArgs = (args || {}) as Record<string, unknown>;
+          const origin = resolveClientOrigin(freshClient);
+          const idemKey = typeof toolArgs.idempotencyKey === 'string' ? toolArgs.idempotencyKey.trim() : '';
+          const argsHash = idemKey ? hashCanonicalArgs(toolArgs) : '';
 
-          if (!tool.readOnlyHint && result.approvalState !== 'pending') {
-            rt.auth.bumpRevision();
+          if (!tool.readOnlyHint && idemKey) {
+            const cached = globalOperationCoordinator.getIdempotentMcpResult(
+              rt.db,
+              freshClient.id,
+              idemKey,
+              tool.name,
+              argsHash
+            );
+            if (cached.hit) {
+              const replayPayload =
+                cached.data && typeof cached.data === 'object' && !Array.isArray(cached.data)
+                  ? { ...(cached.data as Record<string, unknown>), idempotentReplay: true }
+                  : { success: true, data: cached.data, operationId: cached.operationId, idempotentReplay: true };
+              return {
+                content: [{ type: 'text' as const, text: JSON.stringify(replayPayload, null, 2) }],
+              };
+            }
           }
 
-          const decision = result.approvalState === 'pending' ? 'PENDING_APPROVAL' : 'ALLOWED';
+          const executeHandler = () =>
+            tool.handler(
+              toolArgs,
+              {
+                client: freshClient,
+                sessionId,
+                transport: transportKind,
+                requestId,
+                operationId,
+                origin,
+              },
+              rt
+            );
+
+          const beforeChangeTs = nowIso();
+          const result = !tool.readOnlyHint
+            ? await globalOperationCoordinator.withWriteLock(
+                deriveLockKey(tool, toolArgs),
+                executeHandler,
+                { origin }
+              )
+            : await executeHandler();
+
+          const ts = nowIso();
+          const extractedRevision = extractRevisionFromPayload(result.data);
+          const isPendingApproval = result.approvalState === 'pending';
+
+          if (!tool.readOnlyHint && !isPendingApproval) {
+            rt.auth.bumpRevision();
+            try {
+              rt.db
+                .prepare(
+                  `UPDATE change_history
+                   SET operation_id = COALESCE(operation_id, ?),
+                       origin = COALESCE(origin, ?),
+                       client_id = COALESCE(client_id, ?),
+                       client_name = COALESCE(client_name, ?)
+                   WHERE created_at >= ? AND operation_id IS NULL`
+                )
+                .run(operationId, origin, freshClient.id, freshClient.name, beforeChangeTs);
+            } catch {
+              // Non-fatal metadata enrichment
+            }
+
+            const eventType = mapToolToChangeEventType(tool);
+            if (eventType !== 'navigation.requested') {
+              globalOperationCoordinator.emit({
+                type: eventType,
+                module: tool.module,
+                entityType: tool.module,
+                entityId: result.affectedIds?.[0] || null,
+                origin,
+                operationId,
+                revision: extractedRevision,
+                summary: result.auditSummary || `Executed ${tool.name}`,
+              });
+            }
+          }
+
+          const decision = isPendingApproval ? 'PENDING_APPROVAL' : 'ALLOWED';
           rt.auth.recordAudit({
             requestId,
             clientId: freshClient.id,
@@ -161,19 +362,66 @@ export function createScopedMcpServer(params: {
             durationMs: Date.now() - startMs,
           });
 
+          const responsePayload: Record<string, unknown> =
+            result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+              ? {
+                  ...(result.data as Record<string, unknown>),
+                  success: !isPendingApproval,
+                  operationId,
+                  action: tool.name,
+                  message:
+                    typeof (result.data as Record<string, unknown>).message === 'string'
+                      ? (result.data as Record<string, unknown>).message
+                      : result.auditSummary || `Completed ${tool.name}`,
+                  ...(extractedRevision !== undefined ? { revision: extractedRevision } : {}),
+                  ...(isPendingApproval ? { code: 'APPROVAL_REQUIRED' } : {}),
+                  timestamp: ts,
+                }
+              : {
+                  success: !isPendingApproval,
+                  operationId,
+                  action: tool.name,
+                  message: result.auditSummary || `Completed ${tool.name}`,
+                  data: result.data,
+                  ...(extractedRevision !== undefined ? { revision: extractedRevision } : {}),
+                  timestamp: ts,
+                };
+
+          if (!tool.readOnlyHint && !isPendingApproval && idemKey) {
+            globalOperationCoordinator.saveIdempotentMcpResult(rt.db, {
+              clientId: freshClient.id,
+              idempotencyKey: idemKey,
+              operationId,
+              toolName: tool.name,
+              argsHash,
+              data: responsePayload,
+            });
+          }
+
           return {
             content: [
               {
                 type: 'text' as const,
-                text: JSON.stringify(result.data, null, 2),
+                text: JSON.stringify(responsePayload, null, 2),
               },
             ],
           };
         } catch (err) {
-          const code = err instanceof McpAuthError ? err.code : 'EXECUTION_ERROR';
+          const rawCode =
+            err instanceof OperationConflictError
+              ? err.code
+              : err instanceof McpAuthError
+                ? err.code
+                : 'INTERNAL_ERROR';
+          const status =
+            err instanceof OperationConflictError
+              ? err.status
+              : err instanceof McpAuthError
+                ? err.status
+                : 500;
+          const code = normalizeStandardErrorCode(rawCode, status);
           const message = err instanceof Error ? err.message : 'Tool execution failed.';
-          const isDenied =
-            err instanceof McpAuthError && [401, 403, 423, 429, 503].includes(err.status);
+          const isDenied = [401, 403, 423, 429, 503].includes(status);
 
           rt.auth.recordAudit({
             requestId,
@@ -189,12 +437,33 @@ export function createScopedMcpServer(params: {
             durationMs: Date.now() - startMs,
           });
 
+          const errorPayload: Record<string, unknown> = {
+            success: false,
+            code,
+            error: rawCode,
+            message,
+            operationId,
+            action: tool.name,
+            retryable:
+              err instanceof OperationConflictError
+                ? err.retryable
+                : code === 'RATE_LIMITED' || code === 'SERVER_UNAVAILABLE',
+            timestamp: nowIso(),
+          };
+          if (err instanceof OperationConflictError) {
+            errorPayload.currentRevision = err.currentRevision;
+            if (err.lastOrigin) errorPayload.lastOrigin = err.lastOrigin;
+          }
+          if (err instanceof McpAuthError && err.extra) {
+            Object.assign(errorPayload, err.extra);
+          }
+
           return {
             isError: true,
             content: [
               {
                 type: 'text' as const,
-                text: JSON.stringify({ error: code, message }, null, 2),
+                text: JSON.stringify(errorPayload, null, 2),
               },
             ],
           };
@@ -267,7 +536,7 @@ export function createScopedMcpServer(params: {
         const id = String(Array.isArray(variables.id) ? variables.id[0] : variables.id || '');
         try {
           freshClient = rt.auth.assertServerAndClientReady(client);
-          rt.auth.checkRateLimit(freshClient.id);
+          rt.auth.checkRateLimit(freshClient.id, { kind: 'protocol' });
           if (isHardExcludedTarget(id) || isVaultEntityId(rt.db, id)) {
             throw new McpAuthError(403, 'VAULT_ISOLATION', 'Safe Notes & Vault items are permanently excluded from MCP.');
           }

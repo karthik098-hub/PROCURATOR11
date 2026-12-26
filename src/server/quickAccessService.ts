@@ -13,8 +13,9 @@ import type {
   QuickAccessMode,
   QuickAccessPreferences,
   QuickAccessWindow,
+  SessionQuickAccessResponse,
 } from '../shared/types';
-import { nowIso } from './db';
+import { newId, nowIso } from './db';
 
 const RETENTION_DAYS = 365;
 const DEFAULT_WIDGET_LIMIT = 7;
@@ -150,8 +151,17 @@ export function getQuickAccessPreferences(db: DatabaseSync): QuickAccessPreferen
     const qa = parsed.quickAccessPreferences;
     if (!qa || typeof qa !== 'object') return defaults;
 
-    const validModes: QuickAccessMode[] = ['most_used', 'recently_used', 'pinned_only', 'hybrid'];
+    const validModes: QuickAccessMode[] = [
+      'last_session',
+      'current_session',
+      'most_used',
+      'recently_used',
+      'pinned_only',
+      'hybrid',
+    ];
     const validWindows: QuickAccessWindow[] = [7, 30, 90, 'all'];
+    const rawMax = Number(qa.maxShortcuts);
+    const rawInactivity = Number(qa.sessionInactivityMinutes);
 
     return {
       mode: validModes.includes(qa.mode as QuickAccessMode) ? (qa.mode as QuickAccessMode) : defaults.mode,
@@ -163,9 +173,13 @@ export function getQuickAccessPreferences(db: DatabaseSync): QuickAccessPreferen
       excludedModules: Array.isArray(qa.excludedModules)
         ? (qa.excludedModules.filter((m): m is ModuleId => typeof m === 'string') as ModuleId[])
         : defaults.excludedModules,
+      maxShortcuts: Number.isFinite(rawMax) ? Math.max(1, Math.min(20, Math.round(rawMax))) : 8,
+      sessionInactivityMinutes: Number.isFinite(rawInactivity)
+        ? Math.max(5, Math.min(240, Math.round(rawInactivity)))
+        : 30,
     };
   } catch {
-    return defaults;
+    return { ...defaults, maxShortcuts: 8, sessionInactivityMinutes: 30 };
   }
 }
 
@@ -1539,4 +1553,468 @@ export function scrubQuickAccessForEntity(db: DatabaseSync, entityId: string): v
     db.prepare('DELETE FROM quick_access WHERE route = ?').run(r.route);
     db.prepare('DELETE FROM quick_access_buckets WHERE target_key = ?').run(r.tk);
   }
+  try {
+    db.prepare('DELETE FROM gui_session_visits WHERE entity_id = ? OR target_key = ? OR target_key = ?').run(
+      entityId,
+      `notes:${entityId}`,
+      `note:${entityId}`
+    );
+  } catch {
+    // Table may not exist in older fixtures
+  }
 }
+
+// =============================================================================
+// INTELLIGENT LAST-SESSION QUICK ACCESS ENGINE (HUMAN GUI SESSIONS ONLY)
+// =============================================================================
+
+export interface GuiSessionStartOptions {
+  reason?: 'launch' | 'unlock' | 'restore' | 'activity';
+  nowIsoOverride?: string;
+  inactivityMinutesOverride?: number;
+  rapidRestoreGraceSec?: number;
+  forceNew?: boolean;
+}
+
+export interface GuiSessionVisitInput extends QuickAccessVisitInput {
+  sessionId?: string | null;
+  origin?: string;
+  debounceMs?: number;
+}
+
+export function startOrResumeGuiSession(
+  db: DatabaseSync,
+  options?: GuiSessionStartOptions
+): { sessionId: string; resumed: boolean; startedAt: string; previousCompletedSessionId: string | null } {
+  const prefs = getQuickAccessPreferences(db);
+  const inactivityMin = options?.inactivityMinutesOverride ?? prefs.sessionInactivityMinutes ?? 30;
+  const rapidRestoreGraceMs = (options?.rapidRestoreGraceSec ?? 12) * 1000;
+  const nowStr = options?.nowIsoOverride || nowIso();
+  const nowMs = Date.parse(nowStr) || Date.now();
+
+  const openSession = db
+    .prepare(
+      'SELECT id, started_at, last_activity_at FROM gui_navigation_sessions WHERE ended_at IS NULL ORDER BY last_activity_at DESC LIMIT 1'
+    )
+    .get() as { id: string; started_at: string; last_activity_at: string } | undefined;
+
+  if (openSession) {
+    const lastMs = Date.parse(openSession.last_activity_at) || 0;
+    const elapsedMs = Math.max(0, nowMs - lastMs);
+    if (!options?.forceNew && elapsedMs < inactivityMin * 60 * 1000) {
+      db.prepare('UPDATE gui_navigation_sessions SET last_activity_at = ? WHERE id = ?').run(nowStr, openSession.id);
+      const prevCompleted = db
+        .prepare('SELECT id FROM gui_navigation_sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1')
+        .get() as { id: string } | undefined;
+      return {
+        sessionId: openSession.id,
+        resumed: true,
+        startedAt: openSession.started_at,
+        previousCompletedSessionId: prevCompleted?.id || null,
+      };
+    }
+    // Stale or explicitly replaced open session -> finalize it!
+    db.prepare("UPDATE gui_navigation_sessions SET ended_at = last_activity_at, end_reason = ? WHERE id = ?").run(
+      options?.forceNew ? 'replaced' : 'inactivity',
+      openSession.id
+    );
+  }
+
+  // Rapid minimize/restore grace: if user minimized and restored within 12s, continue same session!
+  if (options?.reason === 'restore') {
+    const recentlyClosed = db
+      .prepare(
+        "SELECT id, started_at, ended_at FROM gui_navigation_sessions WHERE ended_at IS NOT NULL AND end_reason = 'minimized' ORDER BY ended_at DESC LIMIT 1"
+      )
+      .get() as { id: string; started_at: string; ended_at: string } | undefined;
+    if (recentlyClosed) {
+      const closedMs = Date.parse(recentlyClosed.ended_at) || 0;
+      if (nowMs - closedMs <= rapidRestoreGraceMs) {
+        db.prepare('UPDATE gui_navigation_sessions SET ended_at = NULL, end_reason = NULL, last_activity_at = ? WHERE id = ?').run(
+          nowStr,
+          recentlyClosed.id
+        );
+        const prevCompleted = db
+          .prepare('SELECT id FROM gui_navigation_sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1')
+          .get() as { id: string } | undefined;
+        return {
+          sessionId: recentlyClosed.id,
+          resumed: true,
+          startedAt: recentlyClosed.started_at,
+          previousCompletedSessionId: prevCompleted?.id || null,
+        };
+      }
+    }
+  }
+
+  const newSessionId = newId();
+  db.prepare(
+    'INSERT INTO gui_navigation_sessions (id, started_at, ended_at, last_activity_at, end_reason, inactivity_threshold_min) VALUES (?, ?, NULL, ?, NULL, ?)'
+  ).run(newSessionId, nowStr, nowStr, inactivityMin);
+
+  const prevCompleted = db
+    .prepare('SELECT id FROM gui_navigation_sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1')
+    .get() as { id: string } | undefined;
+
+  return {
+    sessionId: newSessionId,
+    resumed: false,
+    startedAt: nowStr,
+    previousCompletedSessionId: prevCompleted?.id || null,
+  };
+}
+
+export function endGuiSession(
+  db: DatabaseSync,
+  options?: { sessionId?: string | null; reason?: string; nowIsoOverride?: string }
+): { ended: boolean; sessionId: string | null } {
+  const nowStr = options?.nowIsoOverride || nowIso();
+  const reason = options?.reason || 'window_closed';
+  const target = options?.sessionId
+    ? (db
+        .prepare('SELECT id FROM gui_navigation_sessions WHERE id = ? AND ended_at IS NULL')
+        .get(options.sessionId) as { id: string } | undefined)
+    : (db
+        .prepare('SELECT id FROM gui_navigation_sessions WHERE ended_at IS NULL ORDER BY last_activity_at DESC LIMIT 1')
+        .get() as { id: string } | undefined);
+
+  if (!target) return { ended: false, sessionId: null };
+  db.prepare('UPDATE gui_navigation_sessions SET ended_at = ?, last_activity_at = ?, end_reason = ? WHERE id = ?').run(
+    nowStr,
+    nowStr,
+    reason,
+    target.id
+  );
+  return { ended: true, sessionId: target.id };
+}
+
+export function recordGuiSessionVisit(
+  db: DatabaseSync,
+  input: GuiSessionVisitInput
+): { recorded: boolean; debounced?: boolean; blocked?: boolean; sessionId: string | null; targetKey?: string } {
+  // Never track Violet, background API, or automated navigation
+  if (input.origin && input.origin !== 'human_gui') {
+    return { recorded: false, sessionId: input.sessionId || null };
+  }
+  if (isBlockedQuickAccessInput(db, input)) {
+    return { recorded: false, blocked: true, sessionId: input.sessionId || null };
+  }
+  const prefs = getQuickAccessPreferences(db);
+  if (prefs.paused || prefs.excludedModules.includes(input.moduleId)) {
+    return { recorded: false, sessionId: input.sessionId || null };
+  }
+
+  const canonical = normalizeInputToCanonical(input, true);
+  if (!canonical) return { recorded: false, sessionId: input.sessionId || null };
+
+  const nowStr = input.visitedAt || nowIso();
+  const nowMs = Date.parse(nowStr) || Date.now();
+  const debounceMs = input.debounceMs ?? 2000;
+
+  let sessionId = input.sessionId || null;
+  if (sessionId) {
+    const sRow = db
+      .prepare('SELECT id, ended_at FROM gui_navigation_sessions WHERE id = ?')
+      .get(sessionId) as { id: string; ended_at: string | null } | undefined;
+    if (!sRow || sRow.ended_at) {
+      sessionId = startOrResumeGuiSession(db, { reason: 'activity', nowIsoOverride: nowStr }).sessionId;
+    }
+  } else {
+    sessionId = startOrResumeGuiSession(db, { reason: 'activity', nowIsoOverride: nowStr }).sessionId;
+  }
+
+  const existingVisit = db
+    .prepare('SELECT id, last_visited_at FROM gui_session_visits WHERE session_id = ? AND target_key = ?')
+    .get(sessionId, canonical.targetKey) as { id: string; last_visited_at: string } | undefined;
+
+  if (existingVisit && debounceMs > 0) {
+    const prevMs = Date.parse(existingVisit.last_visited_at) || 0;
+    if (nowMs >= prevMs && nowMs - prevMs < debounceMs) {
+      db.prepare('UPDATE gui_navigation_sessions SET last_activity_at = ? WHERE id = ?').run(nowStr, sessionId);
+      return { recorded: false, debounced: true, sessionId, targetKey: canonical.targetKey };
+    }
+  }
+
+  const id = existingVisit?.id || newId();
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare(
+      `INSERT INTO gui_session_visits (
+         id, session_id, target_key, module_id, dest_type, entity_id, params_json, label,
+         parent_breadcrumb, visit_count, active_engagement_sec, first_visited_at, last_visited_at, hidden
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 0)
+       ON CONFLICT(session_id, target_key) DO UPDATE SET
+         label = excluded.label,
+         params_json = excluded.params_json,
+         parent_breadcrumb = CASE WHEN excluded.parent_breadcrumb <> '' THEN excluded.parent_breadcrumb ELSE gui_session_visits.parent_breadcrumb END,
+         visit_count = gui_session_visits.visit_count + 1,
+         last_visited_at = CASE WHEN excluded.last_visited_at > gui_session_visits.last_visited_at THEN excluded.last_visited_at ELSE gui_session_visits.last_visited_at END,
+         hidden = 0`
+    ).run(
+      id,
+      sessionId,
+      canonical.targetKey,
+      canonical.moduleId,
+      canonical.destType,
+      canonical.entityId,
+      JSON.stringify(canonical.params),
+      canonical.label,
+      canonical.parentBreadcrumb,
+      nowStr,
+      nowStr
+    );
+    db.prepare('UPDATE gui_navigation_sessions SET last_activity_at = ? WHERE id = ?').run(nowStr, sessionId);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+
+  return { recorded: true, sessionId, targetKey: canonical.targetKey };
+}
+
+export function recordGuiSessionEngagement(
+  db: DatabaseSync,
+  params: {
+    sessionId: string;
+    targetKey: string;
+    activeSeconds: number;
+    isFocused?: boolean;
+    isIdle?: boolean;
+    nowIsoOverride?: string;
+  }
+): { updated: boolean } {
+  if (params.isFocused === false || params.isIdle === true) return { updated: false };
+  const sec = Math.min(300, Math.max(0, Math.round(Number(params.activeSeconds || 0))));
+  if (!params.sessionId || !params.targetKey || sec <= 0) return { updated: false };
+  const nowStr = params.nowIsoOverride || nowIso();
+
+  const res = db
+    .prepare(
+      `UPDATE gui_session_visits
+       SET active_engagement_sec = active_engagement_sec + ?, last_visited_at = CASE WHEN ? > last_visited_at THEN ? ELSE last_visited_at END
+       WHERE session_id = ? AND target_key = ?`
+    )
+    .run(sec, nowStr, nowStr, params.sessionId, params.targetKey);
+
+  if (Number(res.changes || 0) > 0) {
+    db.prepare('UPDATE gui_navigation_sessions SET last_activity_at = ? WHERE id = ? AND ended_at IS NULL').run(
+      nowStr,
+      params.sessionId
+    );
+    return { updated: true };
+  }
+  return { updated: false };
+}
+
+export function listSessionQuickAccess(
+  db: DatabaseSync,
+  options?: {
+    view?: 'last_session' | 'current_session';
+    limit?: number;
+    activeSessionId?: string | null;
+  }
+): SessionQuickAccessResponse {
+  const prefs = getQuickAccessPreferences(db);
+  const view = options?.view === 'current_session' ? 'current_session' : 'last_session';
+  const maxShortcuts = Math.max(1, Math.min(20, options?.limit ?? prefs.maxShortcuts ?? 8));
+  const sessionInactivityMinutes = prefs.sessionInactivityMinutes ?? 30;
+  const excludedSet = new Set<string>(prefs.excludedModules);
+
+  // Pinned shortcuts are stored independently and preserved across sessions
+  const pinned = listQuickAccessEntries(db, { modeOverride: 'pinned_only', limit: 30 });
+  const pinnedKeys = new Set(pinned.map((p) => p.targetKey));
+
+  const activeSession = db
+    .prepare('SELECT id, started_at FROM gui_navigation_sessions WHERE ended_at IS NULL ORDER BY last_activity_at DESC LIMIT 1')
+    .get() as { id: string; started_at: string } | undefined;
+
+  const activeId = options?.activeSessionId || activeSession?.id || null;
+
+  const sourceSession =
+    view === 'current_session'
+      ? (activeId
+          ? (db
+              .prepare('SELECT id, started_at, ended_at FROM gui_navigation_sessions WHERE id = ?')
+              .get(activeId) as { id: string; started_at: string; ended_at: string | null } | undefined)
+          : undefined)
+      : (db
+          .prepare(
+            `SELECT id, started_at, ended_at FROM gui_navigation_sessions
+             WHERE ended_at IS NOT NULL ${activeId ? 'AND id != ?' : ''}
+             ORDER BY ended_at DESC LIMIT 1`
+          )
+          .get(...(activeId ? [activeId] : [])) as
+          | { id: string; started_at: string; ended_at: string | null }
+          | undefined);
+
+  if (!sourceSession) {
+    return {
+      view,
+      maxShortcuts,
+      sessionInactivityMinutes,
+      activeSessionId: activeId,
+      sourceSessionId: null,
+      sourceSessionStartedAt: null,
+      sourceSessionEndedAt: null,
+      pinned,
+      recommendations: [],
+    };
+  }
+
+  const visitRows = db
+    .prepare(
+      `SELECT target_key, module_id, dest_type, entity_id, params_json, label, parent_breadcrumb,
+              visit_count, active_engagement_sec, first_visited_at, last_visited_at
+       FROM gui_session_visits
+       WHERE session_id = ? AND hidden = 0`
+    )
+    .all(sourceSession.id) as Array<{
+    target_key: string;
+    module_id: string;
+    dest_type: string;
+    entity_id: string | null;
+    params_json: string | null;
+    label: string;
+    parent_breadcrumb: string | null;
+    visit_count: number;
+    active_engagement_sec: number;
+    first_visited_at: string;
+    last_visited_at: string;
+  }>;
+
+  type CandidateItem = {
+    entry: QuickAccessEntry;
+    visits: number;
+    lastMs: number;
+    engagementSec: number;
+  };
+
+  const candidates: CandidateItem[] = [];
+  for (const r of visitRows) {
+    if (pinnedKeys.has(r.target_key)) continue;
+    if (excludedSet.has(r.module_id)) continue;
+    if (
+      isBlockedQuickAccessInput(db, {
+        targetKey: r.target_key,
+        route: r.target_key,
+        moduleId: r.module_id as ModuleId,
+        entityId: r.entity_id,
+        label: r.label,
+      })
+    ) {
+      continue;
+    }
+
+    const syntheticRow: QuickAccessRow = {
+      route: r.target_key,
+      target_key: r.target_key,
+      label: r.label,
+      module_id: r.module_id,
+      dest_type: r.dest_type,
+      entity_id: r.entity_id,
+      params_json: r.params_json,
+      parent_breadcrumb: r.parent_breadcrumb,
+      visit_count: r.visit_count,
+      last_visited_at: r.last_visited_at,
+      pinned: 0,
+      pin_order: 0,
+      hidden: 0,
+    };
+    const live = resolveLiveDestination(db, syntheticRow);
+    if (live.vaultBlocked || live.availability === 'deleted') continue;
+
+    candidates.push({
+      entry: {
+        targetKey: r.target_key,
+        route: r.target_key,
+        label: live.label,
+        parentBreadcrumb: live.parentBreadcrumb,
+        moduleId: live.moduleId,
+        destType: r.dest_type as QuickAccessDestType,
+        entityId: r.entity_id,
+        params: live.params,
+        visitCount: Number(r.visit_count || 0),
+        windowVisitCount: Number(r.visit_count || 0),
+        lastVisitedAt: r.last_visited_at,
+        pinned: false,
+        pinOrder: 0,
+        hidden: false,
+        availability: live.availability,
+        fallbackTarget: live.fallbackTarget,
+      },
+      visits: Math.max(1, Number(r.visit_count || 1)),
+      lastMs: Date.parse(r.last_visited_at) || 0,
+      engagementSec: Math.max(0, Number(r.active_engagement_sec || 0)),
+    });
+  }
+
+  const maxVisits = candidates.reduce((m, c) => Math.max(m, c.visits), 1);
+  const maxEngagement = candidates.reduce((m, c) => Math.max(m, c.engagementSec), 0);
+  const minMs = candidates.reduce((m, c) => Math.min(m, c.lastMs), Number.POSITIVE_INFINITY);
+  const maxMs = candidates.reduce((m, c) => Math.max(m, c.lastMs), 0);
+  const msSpan = maxMs > minMs ? maxMs - minMs : 0;
+
+  const scored = candidates
+    .map((c) => {
+      const freqNorm = c.visits / maxVisits;
+      const recencyNorm = msSpan > 0 ? (c.lastMs - minMs) / msSpan : 1;
+      const engageNorm = maxEngagement > 0 ? c.engagementSec / maxEngagement : 0;
+      const score = Number((0.55 * freqNorm + 0.30 * recencyNorm + 0.15 * engageNorm).toFixed(6));
+      return {
+        ...c.entry,
+        activeEngagementSec: c.engagementSec,
+        sessionScore: score,
+      };
+    })
+    .sort((a, b) => {
+      if (Math.abs((b.sessionScore || 0) - (a.sessionScore || 0)) > 1e-6) {
+        return (b.sessionScore || 0) - (a.sessionScore || 0);
+      }
+      if (b.visitCount !== a.visitCount) return b.visitCount - a.visitCount;
+      return b.lastVisitedAt.localeCompare(a.lastVisitedAt);
+    })
+    .slice(0, maxShortcuts);
+
+  return {
+    view,
+    maxShortcuts,
+    sessionInactivityMinutes,
+    activeSessionId: activeId,
+    sourceSessionId: sourceSession.id,
+    sourceSessionStartedAt: sourceSession.started_at,
+    sourceSessionEndedAt: sourceSession.ended_at,
+    pinned,
+    recommendations: scored,
+  };
+}
+
+export function removeSessionRecommendation(
+  db: DatabaseSync,
+  targetKey: string,
+  sessionId?: string | null
+): void {
+  if (!targetKey) return;
+  if (sessionId) {
+    db.prepare('UPDATE gui_session_visits SET hidden = 1 WHERE session_id = ? AND target_key = ?').run(
+      sessionId,
+      targetKey
+    );
+  } else {
+    db.prepare('UPDATE gui_session_visits SET hidden = 1 WHERE target_key = ?').run(targetKey);
+  }
+}
+
+export function resetLastSessionRecommendations(db: DatabaseSync, sessionId?: string | null): void {
+  if (sessionId) {
+    db.prepare('DELETE FROM gui_session_visits WHERE session_id = ?').run(sessionId);
+    return;
+  }
+  const latestCompleted = db
+    .prepare('SELECT id FROM gui_navigation_sessions WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1')
+    .get() as { id: string } | undefined;
+  if (latestCompleted) {
+    db.prepare('DELETE FROM gui_session_visits WHERE session_id = ?').run(latestCompleted.id);
+  }
+}
+

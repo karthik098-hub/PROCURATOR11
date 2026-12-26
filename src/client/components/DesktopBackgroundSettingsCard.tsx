@@ -211,7 +211,7 @@ export const DesktopBackgroundSettingsCard: React.FC<{ compact?: boolean }> = ({
               style={{ borderColor: 'var(--pr-border)' }}
             >
               <span style={{ color: 'var(--pr-text-secondary)' }}>
-                Use Quit to genuinely stop the background tray process and local server.
+                Close Window hides the UI while keeping Violet&apos;s MCP core active. Exit Completely stops the tray and backend.
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -220,7 +220,7 @@ export const DesktopBackgroundSettingsCard: React.FC<{ compact?: boolean }> = ({
                   onClick={() => void handleHideToTray()}
                   className="pr-btn px-3 py-1.5 text-xs flex items-center gap-1.5"
                 >
-                  <Minimize2 size={12} /> Hide to Tray
+                  <Minimize2 size={12} /> Close Window (Keep Background Active)
                 </button>
                 <button
                   type="button"
@@ -229,7 +229,7 @@ export const DesktopBackgroundSettingsCard: React.FC<{ compact?: boolean }> = ({
                   className="pr-btn px-3 py-1.5 text-xs flex items-center gap-1.5"
                   style={{ color: 'var(--pr-error)' }}
                 >
-                  <Power size={12} /> Quit Procurator
+                  <Power size={12} /> Exit Procurator Completely
                 </button>
               </div>
             </div>

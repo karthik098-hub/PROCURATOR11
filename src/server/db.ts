@@ -387,6 +387,7 @@ export class ProcuratorDatabase {
     this.paths = initStoragePaths(customRoot, options);
     this.db = new DatabaseSync(this.paths.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.runMigrations();
@@ -3994,6 +3995,158 @@ export class ProcuratorDatabase {
         this.db
           .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
           .run(28, '028_mcp_locked_trusted_access', nowIso());
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
+
+    if (!applied.has(29)) {
+      if (applied.size > 0) {
+        this.createPreMigrationBackup(29);
+      }
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        const addCol29 = (table: string, col: string, colType: string) => {
+          const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+          if (!cols.some((c) => c.name === col)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colType};`);
+          }
+        };
+
+        // 1. Optimistic concurrency revisions & operation origin metadata
+        addCol29('tasks', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+        addCol29('tasks', 'last_origin', "TEXT NOT NULL DEFAULT 'human_gui'");
+        addCol29('tasks', 'last_operation_id', 'TEXT');
+
+        addCol29('projects', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+        addCol29('projects', 'last_origin', "TEXT NOT NULL DEFAULT 'human_gui'");
+        addCol29('projects', 'last_operation_id', 'TEXT');
+
+        addCol29('notes', 'last_origin', "TEXT NOT NULL DEFAULT 'human_gui'");
+        addCol29('notes', 'last_operation_id', 'TEXT');
+
+        addCol29('active_sessions', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+        addCol29('active_sessions', 'last_origin', "TEXT NOT NULL DEFAULT 'human_gui'");
+        addCol29('active_sessions', 'last_operation_id', 'TEXT');
+
+        addCol29('change_history', 'operation_id', 'TEXT');
+        addCol29('change_history', 'origin', "TEXT NOT NULL DEFAULT 'human_gui'");
+        addCol29('change_history', 'client_id', 'TEXT');
+        addCol29('change_history', 'client_name', 'TEXT');
+        addCol29('change_history', 'revision_before', 'INTEGER');
+        addCol29('change_history', 'revision_after', 'INTEGER');
+
+        // 2. Bounded MCP idempotency store
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
+            client_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            operation_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            args_hash TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (client_id, idempotency_key)
+          );
+          CREATE INDEX IF NOT EXISTS idx_mcp_idemp_created ON mcp_idempotency_keys(created_at);
+        `);
+
+        // 3. Explicit user-managed entity aliases for natural language resolution
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS entity_aliases (
+            id TEXT PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            alias TEXT NOT NULL,
+            normalized_alias TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_aliases_unique ON entity_aliases(entity_type, normalized_alias);
+          CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity ON entity_aliases(entity_type, entity_id);
+        `);
+
+        // 4. Human GUI navigation sessions for Last-Session Quick Access
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS gui_navigation_sessions (
+            id TEXT PRIMARY KEY,
+            started_at TEXT NOT NULL,
+            last_activity_at TEXT NOT NULL,
+            ended_at TEXT,
+            end_reason TEXT,
+            inactivity_threshold_min INTEGER NOT NULL DEFAULT 30,
+            is_completed INTEGER NOT NULL DEFAULT 0,
+            total_visits INTEGER NOT NULL DEFAULT 0,
+            total_active_sec INTEGER NOT NULL DEFAULT 0
+          );
+          CREATE INDEX IF NOT EXISTS idx_gui_nav_sessions_completed ON gui_navigation_sessions(ended_at DESC);
+
+          CREATE TABLE IF NOT EXISTS gui_session_visits (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            target_key TEXT NOT NULL,
+            label TEXT NOT NULL,
+            module_id TEXT NOT NULL,
+            dest_type TEXT NOT NULL DEFAULT 'module',
+            entity_id TEXT,
+            params_json TEXT NOT NULL DEFAULT '{}',
+            parent_breadcrumb TEXT NOT NULL DEFAULT '',
+            visit_count INTEGER NOT NULL DEFAULT 1,
+            active_engagement_sec INTEGER NOT NULL DEFAULT 0,
+            first_visited_at TEXT NOT NULL,
+            last_visited_at TEXT NOT NULL,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(session_id, target_key),
+            FOREIGN KEY (session_id) REFERENCES gui_navigation_sessions(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_gui_session_visits_session ON gui_session_visits(session_id, hidden);
+        `);
+
+        // 5. Opt-in proactive assistant notification preferences & queue
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS assistant_notification_prefs (
+            id TEXT PRIMARY KEY DEFAULT 'default',
+            enabled INTEGER NOT NULL DEFAULT 0,
+            dnd INTEGER NOT NULL DEFAULT 0,
+            quiet_hours_enabled INTEGER NOT NULL DEFAULT 0,
+            quiet_start TEXT NOT NULL DEFAULT '22:00',
+            quiet_end TEXT NOT NULL DEFAULT '07:00',
+            categories_json TEXT NOT NULL DEFAULT '{"events":true,"reminders":true,"focus_finished":true,"overdue_tasks":false,"revisions":true,"milestones":true,"workflow_errors":true}',
+            min_priority TEXT NOT NULL DEFAULT 'normal',
+            max_per_hour INTEGER NOT NULL DEFAULT 12,
+            updated_at TEXT NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS assistant_notifications (
+            id TEXT PRIMARY KEY,
+            dedupe_key TEXT,
+            category TEXT NOT NULL,
+            priority TEXT NOT NULL DEFAULT 'normal',
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            entity_type TEXT,
+            entity_id TEXT,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            acknowledged INTEGER NOT NULL DEFAULT 0,
+            acknowledged_at TEXT,
+            created_at TEXT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_notif_dedupe ON assistant_notifications(dedupe_key) WHERE dedupe_key IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS idx_assistant_notif_ack ON assistant_notifications(acknowledged, created_at DESC);
+        `);
+
+        // 6. Performance indexes for high-throughput lookup & MCP queries
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_tasks_active_due ON tasks(deleted_at, completed, due_date);
+          CREATE INDEX IF NOT EXISTS idx_notes_active_updated ON notes(deleted_at, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_projects_active_updated ON projects(deleted_at, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_ai_audit_client_created ON ai_audit_logs(client_id, created_at DESC);
+        `);
+
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(29, '029_violet_native_productivity_core', nowIso());
         this.db.exec('COMMIT;');
       } catch (err) {
         this.db.exec('ROLLBACK;');

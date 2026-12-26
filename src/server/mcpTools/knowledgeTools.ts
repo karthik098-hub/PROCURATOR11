@@ -59,6 +59,7 @@ import {
   type McpToolDefinition,
   type McpToolRuntime,
 } from './types';
+import { OperationConflictError } from '../operationCoordinator';
 
 function detectNoteImageMime(buf: Buffer, fallbackMime?: string): string | null {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
@@ -457,6 +458,7 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         folderId: z.string().nullable().optional(),
         htmlContent: z.string().optional(),
         plainText: z.string().optional(),
+        content: z.string().optional(),
         pinned: z.boolean().optional(),
       },
       handler: async (args, ctx) => {
@@ -473,11 +475,12 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         }
         rt.auth.assertAuthorized(ctx.client, 'notes', 'create', { folderId });
 
+        const textFallback = args.plainText ?? args.content;
         const rawHtml =
           args.htmlContent !== undefined
             ? sanitizeNoteHtml(String(args.htmlContent))
-            : args.plainText
-            ? `<p>${String(args.plainText).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '</p><p>')}</p>`
+            : textFallback
+            ? `<p>${String(textFallback).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '</p><p>')}</p>`
             : '';
         const doc: NoteDocumentPayload = normalizeNoteDocument({ ...defaultNoteDoc(), flowHtml: rawHtml });
         const plainText = extractNotePlainText(doc);
@@ -599,11 +602,13 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         const nextDoc: NoteDocumentPayload = { ...doc, flowHtml: nextFlow, objects: preservedObjects };
         const plainText = extractNotePlainText({ ...nextDoc, objects: doc.objects });
 
+        const origin = ctx.origin || 'violet_mcp';
+        const operationId = ctx.operationId || null;
         rt.db.exec('BEGIN;');
         try {
           rt.db
-            .prepare('UPDATE notes SET title = ?, pinned = ?, updated_at = ? WHERE id = ?')
-            .run(nextTitle, nextPinned, ts, String(args.id));
+            .prepare('UPDATE notes SET title = ?, pinned = ?, last_origin = ?, last_operation_id = ?, updated_at = ? WHERE id = ?')
+            .run(nextTitle, nextPinned, origin, operationId, ts, String(args.id));
           rt.db
             .prepare('UPDATE shared_note_contents SET document_json = ?, plain_text = ?, revision = revision + 1, updated_at = ? WHERE id = ?')
             .run(JSON.stringify(nextDoc), plainText, ts, contentId);
@@ -614,6 +619,7 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         }
 
         const updated = hydrateNoteRow(rt.db, rt.db.prepare('SELECT * FROM notes WHERE id = ?').get(String(args.id)) as Record<string, unknown>);
+        rt.logChange('Notes', 'update', 'note', updated.id, `MCP updated note "${updated.title}"`, existing, updated);
         return {
           data: { note: updated },
           affectedIds: [updated.id],
@@ -2098,7 +2104,7 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         revisionPlanId: z.string().optional(),
         revisionOccurrenceIndex: z.number().int().optional(),
       },
-      handler: async (args) => {
+      handler: async (args, ctx) => {
         if (args.userIntent !== true) {
           throw new McpAuthError(400, 'USER_INTENT_REQUIRED', 'start_activity requires explicit userIntent: true.');
         }
@@ -2120,13 +2126,16 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         });
         const id = newId();
         const ts = nowIso();
+        const origin = ctx.origin || 'violet_mcp';
+        const operationId = ctx.operationId || null;
         rt.db
           .prepare(
             `INSERT INTO active_sessions (
               id, title, subtitle, category, tracked_work_kind, activity_category_id, activity_subcategory_id,
               activity_id, subject_id, unit_id, topic_id, project_id, milestone_id, task_id, learning_item_id, resource_id,
-              revision_plan_id, revision_occurrence_index, description, status, accumulated_sec, last_resumed_at, started_at, segments_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, '[]')`
+              revision_plan_id, revision_occurrence_index, description, status, accumulated_sec, last_resumed_at, started_at, segments_json,
+              revision, last_origin, last_operation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, '[]', 1, ?, ?)`
           )
           .run(
             id,
@@ -2151,7 +2160,9 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
               : null,
             String(args.description || ''),
             ts,
-            ts
+            ts,
+            origin,
+            operationId
           );
         if (args.activityId) {
           rt.db.prepare("UPDATE planner_activities SET state = 'in_progress' WHERE id = ?").run(String(args.activityId));
@@ -2162,6 +2173,7 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
             title: String(args.title).trim(),
             status: 'running',
             startedAt: ts,
+            revision: 1,
             activityCategoryId: resolved.categoryId,
             activitySubcategoryId: resolved.subcategoryId,
           },
@@ -2177,13 +2189,13 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
       module: 'sessions',
       action: 'stop',
       inputShape: {},
-      handler: async () => {
+      handler: async (_args, ctx) => {
         const row = rt.db.prepare('SELECT * FROM active_sessions LIMIT 1').get() as Record<string, unknown> | undefined;
         if (!row) throw new McpAuthError(404, 'NOT_FOUND', 'No active session.');
         const segments = parseJsonSafe<ActiveTimeSegment[]>(String(row.segments_json || '[]'), []);
         if (row.status === 'paused') {
           return {
-            data: { id: String(row.id), status: 'paused', accumulatedSec: Number(row.accumulated_sec || 0), alreadyPaused: true },
+            data: { id: String(row.id), status: 'paused', accumulatedSec: Number(row.accumulated_sec || 0), revision: Number(row.revision ?? 1), alreadyPaused: true },
             affectedIds: [String(row.id)],
             auditSummary: 'Pause requested (session already paused)',
           };
@@ -2195,11 +2207,12 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
         if (Number.isFinite(lastMs) && Number.isFinite(nowMs) && nowMs > lastMs) {
           segments.push({ startIso: String(row.last_resumed_at), endIso: pauseIso });
         }
+        const nextRev = Number(row.revision ?? 1) + 1;
         rt.db
-          .prepare("UPDATE active_sessions SET status = 'paused', accumulated_sec = ?, segments_json = ? WHERE id = ?")
-          .run(totalSec, JSON.stringify(segments), String(row.id));
+          .prepare("UPDATE active_sessions SET status = 'paused', accumulated_sec = ?, segments_json = ?, revision = ?, last_origin = ?, last_operation_id = ? WHERE id = ?")
+          .run(totalSec, JSON.stringify(segments), nextRev, ctx.origin || 'violet_mcp', ctx.operationId || null, String(row.id));
         return {
-          data: { id: String(row.id), status: 'paused', accumulatedSec: totalSec, segments },
+          data: { id: String(row.id), status: 'paused', accumulatedSec: totalSec, revision: nextRev, segments },
           affectedIds: [String(row.id)],
           auditSummary: `Paused active session "${String(row.title)}" (${totalSec}s)`,
         };
@@ -2208,24 +2221,41 @@ export function buildKnowledgeTools(rt: McpToolRuntime): McpToolDefinition[] {
     {
       name: 'resume_activity',
       title: 'Resume Active Focus Timer',
-      description: 'Resume a paused focus timer session without counting paused time.',
+      description: 'Resume a paused focus timer session without counting paused time. Respects manual user pause override unless forceOverrideHuman is explicitly set.',
       module: 'sessions',
       action: 'start',
-      inputShape: {},
-      handler: async () => {
+      inputShape: {
+        forceOverrideHuman: z.boolean().optional(),
+      },
+      handler: async (args, ctx) => {
         const row = rt.db.prepare('SELECT * FROM active_sessions LIMIT 1').get() as Record<string, unknown> | undefined;
         if (!row) throw new McpAuthError(404, 'NOT_FOUND', 'No active session.');
         if (row.status === 'running') {
           return {
-            data: { id: String(row.id), status: 'running', accumulatedSec: Number(row.accumulated_sec || 0), alreadyRunning: true },
+            data: { id: String(row.id), status: 'running', accumulatedSec: Number(row.accumulated_sec || 0), revision: Number(row.revision ?? 1), alreadyRunning: true },
             affectedIds: [String(row.id)],
             auditSummary: 'Resume requested (session already running)',
           };
         }
+        if (String(row.last_origin || '') === 'human_gui' && args.forceOverrideHuman !== true) {
+          throw new OperationConflictError(
+            'The active session was manually paused by the user. Pass forceOverrideHuman: true only if the user explicitly asked to resume it.',
+            {
+              status: 409,
+              code: 'RECORD_CONFLICT',
+              retryable: false,
+              currentRevision: Number(row.revision ?? 1),
+              lastOrigin: 'human_gui',
+            }
+          );
+        }
         const ts = nowIso();
-        rt.db.prepare("UPDATE active_sessions SET status = 'running', last_resumed_at = ? WHERE id = ?").run(ts, String(row.id));
+        const nextRev = Number(row.revision ?? 1) + 1;
+        rt.db
+          .prepare("UPDATE active_sessions SET status = 'running', last_resumed_at = ?, revision = ?, last_origin = ?, last_operation_id = ? WHERE id = ?")
+          .run(ts, nextRev, ctx.origin || 'violet_mcp', ctx.operationId || null, String(row.id));
         return {
-          data: { id: String(row.id), status: 'running', accumulatedSec: Number(row.accumulated_sec || 0), lastResumedAt: ts },
+          data: { id: String(row.id), status: 'running', accumulatedSec: Number(row.accumulated_sec || 0), revision: nextRev, lastResumedAt: ts },
           affectedIds: [String(row.id)],
           auditSummary: `Resumed active session "${String(row.title)}"`,
         };

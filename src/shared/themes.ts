@@ -256,6 +256,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     trackExactPages: true,
     paused: false,
     excludedModules: [],
+    maxShortcuts: 8,
+    sessionInactivityMinutes: 30,
   },
   startup: {
     enabled: true,

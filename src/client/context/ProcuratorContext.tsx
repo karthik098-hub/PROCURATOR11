@@ -75,6 +75,7 @@ import type {
   OverdueAlertSummary,
   QuickAccessEntry,
   RecentColor,
+  SessionQuickAccessResponse,
   StorageStats,
   StudySection,
   ThemeRecord,
@@ -83,6 +84,7 @@ import type {
 } from '../../shared/types';
 import {
   api,
+  buildAuthorizedHeaders,
   setInMemoryAppToken,
   setInMemoryVaultToken,
   subscribeLockSignals,
@@ -282,6 +284,9 @@ interface ProcuratorContextValue {
   recordRecentColor: (name: string, hex: string) => Promise<void>;
   quickAccess: QuickAccessEntry[];
   refreshQuickAccess: () => Promise<QuickAccessEntry[]>;
+  activeGuiSessionId: string | null;
+  sessionQuickAccess: SessionQuickAccessResponse | null;
+  refreshSessionQuickAccess: (view?: 'last_session' | 'current_session') => Promise<SessionQuickAccessResponse | null>;
   pinQuickAccessTarget: (target: CanonicalQuickAccessTarget, pinned: boolean) => Promise<void>;
   togglePinCurrentLocation: () => Promise<void>;
   hideQuickAccessEntry: (targetKey: string, hidden: boolean) => Promise<void>;
@@ -572,6 +577,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const syncBroadcastRef = useRef<BroadcastChannel | null>(null);
   const workspaceLoadedRef = useRef(false);
   const mcpRevisionInFlightRef = useRef(false);
+  const sseConnectedRef = useRef(false);
+  const sseSeqRef = useRef(0);
+  const [activeGuiSessionId, setActiveGuiSessionId] = useState<string | null>(null);
+  const activeGuiSessionIdRef = useRef<string | null>(null);
+  activeGuiSessionIdRef.current = activeGuiSessionId;
+  const [sessionQuickAccess, setSessionQuickAccess] = useState<SessionQuickAccessResponse | null>(null);
   const pendingProtocolActivationRef = useRef<ProtocolActivationPayload | null>(null);
   const offlineReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appLockedRef = useRef(appLocked);
@@ -1448,13 +1459,14 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, [appLocked, safeMode]);
 
-  // Live MCP revision & pending approval polling while unlocked (disabled in Safe Mode)
+  // Lightweight fallback MCP revision poll (runs only as a 15s safety net when SSE is disconnected)
   useEffect(() => {
     if (!loaded || appLocked || safeMode) return;
     void refreshMcpRevision();
     const timer = setInterval(() => {
+      if (sseConnectedRef.current && document.visibilityState === 'visible') return;
       void refreshMcpRevision();
-    }, 2500);
+    }, 15_000);
     return () => clearInterval(timer);
   }, [loaded, appLocked, safeMode, refreshMcpRevision]);
 
@@ -1664,6 +1676,26 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     );
   }, [currentQuickAccessTarget, quickAccess]);
 
+  const refreshSessionQuickAccess = useCallback(
+    async (viewOverride?: 'last_session' | 'current_session'): Promise<SessionQuickAccessResponse | null> => {
+      try {
+        const prefMode = preferences.quickAccessPreferences?.mode;
+        const view = viewOverride || (prefMode === 'current_session' ? 'current_session' : 'last_session');
+        const limit = preferences.quickAccessPreferences?.maxShortcuts ?? 8;
+        const qs = new URLSearchParams({ view, limit: String(limit) });
+        if (activeGuiSessionIdRef.current) {
+          qs.set('activeSessionId', activeGuiSessionIdRef.current);
+        }
+        const data = await api.get<SessionQuickAccessResponse>(`/api/quick-access/sessions?${qs.toString()}`);
+        setSessionQuickAccess(data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    [preferences.quickAccessPreferences?.mode, preferences.quickAccessPreferences?.maxShortcuts]
+  );
+
   const trackVisit = useCallback(
     (loc: NavLocation, skipTrack?: boolean) => {
       // NEVER record Safe Notes / sensitive views in quick access or persistent lastVisitedRoute
@@ -1678,18 +1710,32 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           // Deduplicate consecutive identical visits within a short burst (prevents double counting on quick updates)
           if (!last || last.key !== canonical.targetKey || nowMs - last.at > 1500) {
             lastTrackedTargetRef.current = { key: canonical.targetKey, at: nowMs };
+            const visitPayload = {
+              targetKey: canonical.targetKey,
+              route: canonical.route,
+              moduleId: canonical.moduleId,
+              destType: canonical.destType,
+              entityId: canonical.entityId,
+              params: canonical.params,
+              label: canonical.label,
+              parentBreadcrumb: canonical.parentBreadcrumb,
+            };
             api
-              .post<QuickAccessEntry[]>('/api/quick-access/visit', {
-                targetKey: canonical.targetKey,
-                route: canonical.route,
-                moduleId: canonical.moduleId,
-                destType: canonical.destType,
-                entityId: canonical.entityId,
-                params: canonical.params,
-                label: canonical.label,
-                parentBreadcrumb: canonical.parentBreadcrumb,
-              })
+              .post<QuickAccessEntry[]>('/api/quick-access/visit', visitPayload)
               .then((qa) => setQuickAccess(qa))
+              .catch(() => {});
+            api
+              .post<{ sessionId: string }>('/api/quick-access/session/visit', {
+                ...visitPayload,
+                sessionId: activeGuiSessionIdRef.current,
+                origin: 'human_gui',
+              })
+              .then((res) => {
+                if (res?.sessionId && res.sessionId !== activeGuiSessionIdRef.current) {
+                  activeGuiSessionIdRef.current = res.sessionId;
+                  setActiveGuiSessionId(res.sessionId);
+                }
+              })
               .catch(() => {});
           }
         }
@@ -2654,6 +2700,285 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
   }, [setAppZoom, zoomInApp, zoomOutApp, resetAppZoom]);
 
+  // --- AUTHENTICATED SSE COORDINATION STREAM (NO TOKENS IN URL) ---
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+  const openNewTabRef = useRef(openNewTab);
+  openNewTabRef.current = openNewTab;
+  const switchTabRef = useRef(switchTab);
+  switchTabRef.current = switchTab;
+
+  useEffect(() => {
+    if (!loaded || appLocked || safeMode) {
+      sseConnectedRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingDataRefresh = false;
+    let pendingSessionRefresh = false;
+    let pendingMcpRefresh = false;
+    let controller: AbortController | null = null;
+    let retryDelayMs = 1500;
+
+    const flushCoalescedEvents = () => {
+      coalesceTimer = null;
+      if (cancelled || appLockedRef.current) return;
+      if (pendingSessionRefresh) {
+        pendingSessionRefresh = false;
+        api.get<ActiveSession | null>('/api/sessions/active', { timeoutMs: 8_000 }).then(setActiveSession).catch(() => {});
+      }
+      if (pendingMcpRefresh) {
+        pendingMcpRefresh = false;
+        void refreshMcpRevision();
+        api.get<NotificationItem[]>('/api/notifications', { timeoutMs: 8_000 }).then(setNotifications).catch(() => {});
+      }
+      if (pendingDataRefresh) {
+        pendingDataRefresh = false;
+        setDataRevision((n) => n + 1);
+      }
+    };
+
+    const handleSsePayload = (rawData: string) => {
+      try {
+        const parsed = JSON.parse(rawData) as {
+          seq?: number;
+          latestSeq?: number;
+          eventType?: string;
+          module?: string;
+          origin?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (typeof parsed.latestSeq === 'number' && parsed.latestSeq > sseSeqRef.current) {
+          sseSeqRef.current = parsed.latestSeq;
+        }
+        if (typeof parsed.seq === 'number' && parsed.seq > sseSeqRef.current) {
+          sseSeqRef.current = parsed.seq;
+        }
+        const evType = parsed.eventType;
+        if (!evType) return;
+
+        // Handle explicit Violet navigation commands when unlocked
+        if (evType === 'navigation.requested' && parsed.payload && !appLockedRef.current) {
+          const action = String(parsed.payload.action || '');
+          const mod = parsed.payload.moduleId as ModuleId | undefined;
+          const entityId = (parsed.payload.entityId as string | null | undefined) ?? null;
+          const params = (parsed.payload.params as Record<string, string> | undefined) || undefined;
+          const label = typeof parsed.payload.label === 'string' ? parsed.payload.label : undefined;
+          const targetTabId = typeof parsed.payload.tabId === 'string' ? parsed.payload.tabId : null;
+          if (action === 'focus_tab' && targetTabId) {
+            switchTabRef.current(targetTabId);
+          } else if (action === 'open_new_tab' && mod) {
+            openNewTabRef.current(mod, { entityId, params, label, skipTrack: true });
+          } else if (action === 'navigate_active_tab' && mod) {
+            navigateRef.current(mod, { entityId, params, label, skipTrack: true });
+          }
+          return;
+        }
+
+        // Ignore echo of our own human GUI writes where local UI already updated
+        if (parsed.origin === 'human_gui') {
+          if (evType.startsWith('activity.')) {
+            pendingSessionRefresh = true;
+          } else {
+            return;
+          }
+        } else {
+          if (evType.startsWith('activity.')) {
+            pendingSessionRefresh = true;
+          }
+          if (evType.startsWith('mcp.') || evType.startsWith('approval.')) {
+            pendingMcpRefresh = true;
+          }
+          pendingDataRefresh = true;
+          pendingMcpRefresh = true;
+        }
+
+        if (!coalesceTimer) {
+          coalesceTimer = setTimeout(flushCoalescedEvents, 150);
+        }
+      } catch {
+        // ignore malformed SSE frame
+      }
+    };
+
+    const connect = async () => {
+      if (cancelled || appLockedRef.current) return;
+      controller = new AbortController();
+      try {
+        const res = await fetch(`/api/events/stream?sinceSeq=${sseSeqRef.current}`, {
+          method: 'GET',
+          headers: buildAuthorizedHeaders({ Accept: 'text/event-stream' }, true),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`SSE stream status ${res.status}`);
+        }
+        sseConnectedRef.current = true;
+        retryDelayMs = 1500;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLines = frame
+              .split('\n')
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trim());
+            if (dataLines.length > 0) {
+              handleSsePayload(dataLines.join('\n'));
+            }
+          }
+        }
+      } catch {
+        // Reconnect with bounded backoff unless cancelled or locked
+      } finally {
+        sseConnectedRef.current = false;
+        if (!cancelled && !appLockedRef.current) {
+          reconnectTimer = setTimeout(() => {
+            retryDelayMs = Math.min(15_000, retryDelayMs * 2);
+            void connect();
+          }, retryDelayMs);
+        }
+      }
+    };
+
+    void connect();
+
+    return () => {
+      cancelled = true;
+      sseConnectedRef.current = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (coalesceTimer) clearTimeout(coalesceTimer);
+      controller?.abort();
+    };
+  }, [loaded, appLocked, safeMode, refreshMcpRevision]);
+
+  // --- REPORT LIVE GUI VIEW STATE FOR VIOLET COORDINATION ---
+  useEffect(() => {
+    if (!loaded || safeMode) return;
+    if (appLocked) {
+      api.post('/api/gui/state', { connected: false }).catch(() => {});
+      return;
+    }
+    const timer = setTimeout(() => {
+      const sanitizedTabs = tabs.map((t) => {
+        const isVaultTab = String(t.moduleId) === 'safe_notes' || String(t.moduleId) === 'safe-notes';
+        return {
+          id: t.id,
+          module: t.moduleId,
+          title: isVaultTab ? 'Protected View' : t.title,
+          pinned: Boolean(t.isPinned),
+          hasUnsavedChanges: Boolean(t.hasUnsavedChanges),
+          location: isVaultTab
+            ? null
+            : {
+                moduleId: t.location.moduleId,
+                entityId: t.location.entityId ?? null,
+                label: t.location.label,
+                params: t.location.params || {},
+              },
+        };
+      });
+      const activeIsVault =
+        String(currentLocation.moduleId) === 'safe_notes' || String(currentLocation.moduleId) === 'safe-notes';
+      api
+        .post('/api/gui/state', {
+          connected: true,
+          activeTabId,
+          activeModule: currentLocation.moduleId,
+          activeTitle: activeIsVault ? 'Protected View' : currentLocation.label,
+          activeLocation: activeIsVault
+            ? null
+            : {
+                moduleId: currentLocation.moduleId,
+                entityId: currentLocation.entityId ?? null,
+                label: currentLocation.label,
+                params: currentLocation.params || {},
+              },
+          tabs: sanitizedTabs,
+        })
+        .catch(() => {});
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [loaded, appLocked, safeMode, activeTabId, currentLocation, tabs]);
+
+  // --- HUMAN GUI SESSION LIFECYCLE FOR LAST-SESSION QUICK ACCESS ---
+  useEffect(() => {
+    if (!loaded || safeMode) return;
+    if (appLocked) {
+      if (activeGuiSessionIdRef.current) {
+        const sid = activeGuiSessionIdRef.current;
+        activeGuiSessionIdRef.current = null;
+        setActiveGuiSessionId(null);
+        api.post('/api/quick-access/session/end', { sessionId: sid, reason: 'app_locked' }).catch(() => {});
+      }
+      return;
+    }
+    let cancelled = false;
+    const inactivityMinutes = preferences.quickAccessPreferences?.sessionInactivityMinutes ?? 30;
+    api
+      .post<{ sessionId: string }>('/api/quick-access/session/start', {
+        sessionId: activeGuiSessionIdRef.current,
+        inactivityMinutes,
+      })
+      .then((res) => {
+        if (cancelled || !res?.sessionId) return;
+        activeGuiSessionIdRef.current = res.sessionId;
+        setActiveGuiSessionId(res.sessionId);
+        void refreshSessionQuickAccess();
+      })
+      .catch(() => {});
+
+    const handleBeforeUnload = () => {
+      const sid = activeGuiSessionIdRef.current;
+      if (!sid) return;
+      try {
+        void fetch('/api/quick-access/session/end', {
+          method: 'POST',
+          headers: buildAuthorizedHeaders(),
+          body: JSON.stringify({ sessionId: sid, reason: 'window_closed' }),
+          keepalive: true,
+        });
+      } catch {
+        // ignore during unload
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [loaded, appLocked, safeMode, preferences.quickAccessPreferences?.sessionInactivityMinutes, refreshSessionQuickAccess]);
+
+  // Focused active engagement heartbeat (15s) — never counts idle, hidden, or Vault views
+  useEffect(() => {
+    if (!loaded || appLocked || safeMode || !activeGuiSessionId || !currentQuickAccessTarget) return;
+    if (currentLocation.sensitive || currentLocation.moduleId === 'home') return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      const idleMs = performance.now() - lastUserActivityMonoRef.current;
+      if (idleMs > 60_000) return;
+      api
+        .post('/api/quick-access/session/engagement', {
+          sessionId: activeGuiSessionId,
+          targetKey: currentQuickAccessTarget.targetKey,
+          deltaSeconds: 15,
+          windowFocused: true,
+          isIdle: false,
+        })
+        .catch(() => {});
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [loaded, appLocked, safeMode, activeGuiSessionId, currentQuickAccessTarget, currentLocation.sensitive, currentLocation.moduleId]);
+
   // Global keyboard & mouse Back/Forward/Up shortcuts driven by customizable shortcut settings
   useEffect(() => {
     const hasGlobalModalOpen =
@@ -2762,10 +3087,11 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           return;
         }
         if (/^[1-9]$/.test(e.key)) {
-          const digit = parseInt(e.key, 10) - 1;
-          if (tabs[digit]) {
+          const num = parseInt(e.key, 10);
+          const targetTab = num === 9 ? tabs[tabs.length - 1] : tabs[num - 1];
+          if (targetTab) {
             e.preventDefault();
-            switchTab(tabs[digit].id);
+            switchTab(targetTab.id);
             return;
           }
         }
@@ -2896,6 +3222,9 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         recordRecentColor,
         quickAccess,
         refreshQuickAccess,
+        activeGuiSessionId,
+        sessionQuickAccess,
+        refreshSessionQuickAccess,
         pinQuickAccessTarget,
         togglePinCurrentLocation,
         hideQuickAccessEntry,

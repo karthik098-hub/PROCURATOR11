@@ -31,6 +31,8 @@ import {
   EMPTY_CRUD,
   MCP_MODULE_LIST,
   MCP_OPERATION_LIST,
+  MCP_RATE_LIMIT_MAX,
+  MCP_RATE_LIMIT_MIN,
   MCP_TOOL_CATEGORIES,
   normalizePermissions,
   type McpAuditLogEntry,
@@ -197,6 +199,12 @@ export const McpSettingsPanel: React.FC = () => {
   // UI feedback states
   const [busy, setBusy] = useState(false);
   const [testResult, setTestResult] = useState<Record<string, unknown> | null>(null);
+  const [selfTestResult, setSelfTestResult] = useState<{
+    ok: boolean;
+    executedAt: string;
+    durationMs: number;
+    checks: Array<{ name: string; ok: boolean; detail: string }>;
+  } | null>(null);
   const [revealedSecret, setRevealedSecret] = useState<{
     clientName: string;
     token: string;
@@ -404,6 +412,11 @@ export const McpSettingsPanel: React.FC = () => {
 
   const saveServerConfig = async (e: React.FormEvent) => {
     e.preventDefault();
+    const rate = Number(configDraft.rateLimitPerMin ?? 60);
+    if (!Number.isFinite(rate) || rate < MCP_RATE_LIMIT_MIN || rate > MCP_RATE_LIMIT_MAX) {
+      toast(`Rate limit must be between ${MCP_RATE_LIMIT_MIN} and ${MCP_RATE_LIMIT_MAX} requests/min per client.`, 'error');
+      return;
+    }
     setBusy(true);
     try {
       const next = await api.put<McpServerStatusPayload>('/api/mcp/config', configDraft);
@@ -428,6 +441,42 @@ export const McpSettingsPanel: React.FC = () => {
       toast(res.ok ? 'MCP connection check passed' : String(res.message || 'MCP server is disabled'), res.ok ? 'success' : 'warning');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Connection test failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runSafeSelfTest = async () => {
+    setBusy(true);
+    try {
+      const res = await api.post<{
+        ok: boolean;
+        executedAt: string;
+        durationMs: number;
+        checks: Array<{ name: string; ok: boolean; detail: string }>;
+      }>('/api/mcp/diagnostics/self-test', {});
+      setSelfTestResult(res);
+      await loadAllMcpData();
+      toast(
+        res.ok
+          ? `Safe diagnostic self-test passed (${res.checks.length} checks in ${res.durationMs} ms)`
+          : 'Safe self-test reported one or more issues',
+        res.ok ? 'success' : 'warning'
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Safe self-test failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyRedactedDiagnosticReport = async () => {
+    setBusy(true);
+    try {
+      const report = await api.get<Record<string, unknown>>('/api/mcp/diagnostics/report');
+      await copyText(JSON.stringify(report, null, 2), 'Redacted diagnostic report');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Could not build diagnostic report', 'error');
     } finally {
       setBusy(false);
     }
@@ -984,44 +1033,135 @@ export const McpSettingsPanel: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-semibold flex items-center gap-2" style={{ color: 'var(--pr-heading)' }}>
                   <Activity size={14} style={{ color: 'var(--pr-accent)' }} />
-                  Server Diagnostics & Compact Endpoint
+                  Server Diagnostics, Quotas &amp; Coordinator Health
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadAllMcpData()}
-                  className="pr-btn px-2.5 py-1 text-[11px] flex items-center gap-1"
-                >
-                  <RefreshCw size={11} /> Refresh Diagnostics
-                </button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void runSafeSelfTest()}
+                    className="pr-btn px-2.5 py-1 text-[11px] flex items-center gap-1"
+                  >
+                    <ShieldCheck size={11} /> Run Safe Self-Test
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void copyRedactedDiagnosticReport()}
+                    className="pr-btn px-2.5 py-1 text-[11px] flex items-center gap-1"
+                  >
+                    <Copy size={11} /> Copy Redacted Report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadAllMcpData()}
+                    className="pr-btn px-2.5 py-1 text-[11px] flex items-center gap-1"
+                  >
+                    <RefreshCw size={11} /> Refresh
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Requests / Tool Execs (1m)</div>
+                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
+                    {diagnostics.requestsPerMin ?? 0} req · {diagnostics.toolExecutionsPerMin ?? 0} tools
+                  </div>
+                </div>
+                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Latency (Avg / p95)</div>
+                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
+                    {diagnostics.avgLatencyMs !== null
+                      ? `${diagnostics.avgLatencyMs} ms / ${diagnostics.p95LatencyMs ?? diagnostics.avgLatencyMs} ms`
+                      : 'No calls yet'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Coordinator (Active / Queue)</div>
+                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
+                    {diagnostics.coordinator?.activeOperations ?? 0} active · {diagnostics.coordinator?.pendingWrites ?? 0} queued
+                  </div>
+                </div>
+                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Core Memory (RSS / Heap)</div>
+                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
+                    {diagnostics.runtime
+                      ? `${diagnostics.runtime.rssMb} MB / ${diagnostics.runtime.heapUsedMb} MB`
+                      : 'N/A'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="p-2 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
                   <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>MCP Protocol</div>
                   <div className="font-mono font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
                     {diagnostics.protocolVersion}
                   </div>
                 </div>
-                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
-                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Avg Tool Latency</div>
-                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
-                    {diagnostics.avgLatencyMs !== null ? `${diagnostics.avgLatencyMs} ms` : 'No calls yet'}
-                  </div>
-                </div>
-                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                <div className="p-2 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
                   <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Last Request</div>
                   <div className="font-mono truncate mt-0.5" style={{ color: 'var(--pr-heading)' }}>
                     {diagnostics.lastRequestTool || 'None'}
                     {diagnostics.lastRequestStatus ? ` (${diagnostics.lastRequestStatus})` : ''}
                   </div>
                 </div>
-                <div className="p-2.5 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
-                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Recorded Calls</div>
+                <div className="p-2 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Recorded Calls / 429s</div>
                   <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
-                    {diagnostics.totalRequestsRecorded}
+                    {diagnostics.totalRequestsRecorded} / {diagnostics.rateLimitViolations ?? 0}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}>
+                  <div className="text-[10px] uppercase" style={{ color: 'var(--pr-text-secondary)' }}>Conflicts / Timeouts</div>
+                  <div className="font-mono-tabular font-semibold mt-0.5" style={{ color: 'var(--pr-heading)' }}>
+                    {diagnostics.coordinator?.conflictCount ?? 0} / {diagnostics.coordinator?.timeoutCount ?? 0}
                   </div>
                 </div>
               </div>
+
+              {selfTestResult && (
+                <div
+                  className="p-2.5 rounded border space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--pr-panel-alt-bg)',
+                    borderColor: selfTestResult.ok ? 'var(--pr-success)' : 'var(--pr-warning)',
+                  }}
+                >
+                  <div className="flex items-center justify-between font-medium">
+                    <span className="flex items-center gap-1.5" style={{ color: 'var(--pr-heading)' }}>
+                      {selfTestResult.ok ? (
+                        <CheckCircle2 size={13} style={{ color: 'var(--pr-success)' }} />
+                      ) : (
+                        <AlertTriangle size={13} style={{ color: 'var(--pr-warning)' }} />
+                      )}
+                      Safe Self-Test {selfTestResult.ok ? 'Passed' : 'Warnings'} ({selfTestResult.durationMs} ms)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelfTestResult(null)}
+                      className="text-[11px] cursor-pointer"
+                      style={{ color: 'var(--pr-text-secondary)' }}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px]">
+                    {selfTestResult.checks.map((chk) => (
+                      <div key={chk.name} className="flex items-center gap-1.5 truncate">
+                        {chk.ok ? (
+                          <Check size={11} style={{ color: 'var(--pr-success)' }} className="shrink-0" />
+                        ) : (
+                          <XCircle size={11} style={{ color: 'var(--pr-error)' }} className="shrink-0" />
+                        )}
+                        <span className="font-medium shrink-0">{chk.name}:</span>
+                        <span className="truncate" style={{ color: 'var(--pr-text-secondary)' }}>{chk.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="space-y-1">
                 <div className="text-[11px] font-medium" style={{ color: 'var(--pr-heading)' }}>
@@ -1043,6 +1183,26 @@ export const McpSettingsPanel: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {diagnostics.rateLimitStatusByClient && diagnostics.rateLimitStatusByClient.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium" style={{ color: 'var(--pr-text-secondary)' }}>
+                    Per-Client Rate Limit Quotas (Rolling 60s Window)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {diagnostics.rateLimitStatusByClient.map((q) => (
+                      <div
+                        key={q.clientId}
+                        className="px-2.5 py-1 rounded border text-[11px] font-mono-tabular"
+                        style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}
+                      >
+                        <strong style={{ color: 'var(--pr-heading)' }}>{q.clientName}</strong>: {q.used}/{q.limit} ({q.remaining} left · reset {q.resetInSeconds}s
+                        {q.rejectedCount > 0 ? ` · ${q.rejectedCount} rejected` : ''})
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {diagnostics.authorizedToolsByClient.length > 0 && (
                 <div className="space-y-1.5">
@@ -1113,11 +1273,13 @@ export const McpSettingsPanel: React.FC = () => {
               </label>
 
               <label className="space-y-1">
-                <span style={{ color: 'var(--pr-text-secondary)' }}>Rate Limit (requests / min / client)</span>
+                <span style={{ color: 'var(--pr-text-secondary)' }}>
+                  Rate Limit ({MCP_RATE_LIMIT_MIN}–{MCP_RATE_LIMIT_MAX} req / min / client)
+                </span>
                 <input
                   type="number"
-                  min={5}
-                  max={600}
+                  min={MCP_RATE_LIMIT_MIN}
+                  max={MCP_RATE_LIMIT_MAX}
                   value={configDraft.rateLimitPerMin ?? 60}
                   onChange={(e) => setConfigDraft((p) => ({ ...p, rateLimitPerMin: Number(e.target.value) }))}
                   className="pr-input w-full font-mono-tabular"

@@ -17,11 +17,15 @@ import type {
 } from '../../shared/mcpTypes';
 import type { BatchLogFn } from '../deletionService';
 
+import type { OperationOrigin } from '../operationCoordinator';
+
 export interface McpToolExecutionContext {
   client: AuthenticatedMcpClient;
   sessionId: string | null;
   transport: McpTransportKind;
   requestId: string;
+  operationId?: string;
+  origin?: OperationOrigin;
 }
 
 export interface McpToolRuntime {

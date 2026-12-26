@@ -23,19 +23,35 @@ function sendJsonRpcError(
   httpStatus: number,
   code: string,
   message: string,
-  reqBody?: unknown
+  reqBody?: unknown,
+  extra?: Record<string, unknown>
 ): void {
   const reqId =
     reqBody && typeof reqBody === 'object' && !Array.isArray(reqBody) && 'id' in reqBody
       ? (reqBody as { id: string | number | null }).id
       : null;
   res.setHeader('Cache-Control', 'no-store');
+  if (httpStatus === 429) {
+    if (typeof extra?.retryAfterSeconds === 'number') {
+      res.setHeader('Retry-After', String(extra.retryAfterSeconds));
+    }
+    if (typeof extra?.limit === 'number') {
+      res.setHeader('X-RateLimit-Limit', String(extra.limit));
+    }
+    res.setHeader('X-RateLimit-Remaining', String(typeof extra?.remaining === 'number' ? extra.remaining : 0));
+    if (typeof extra?.resetInSeconds === 'number') {
+      res.setHeader('X-RateLimit-Reset', String(extra.resetInSeconds));
+    }
+  }
   res.status(httpStatus).json({
     jsonrpc: '2.0',
+    code,
+    message,
+    ...(extra || {}),
     error: {
       code: -32000,
       message,
-      data: { code, status: httpStatus },
+      data: { code, status: httpStatus, ...(extra || {}) },
     },
     id: reqId ?? null,
   });
@@ -162,7 +178,10 @@ export function createMcpRouters(
           ? authHeader.slice(7).trim()
           : null;
       const client = auth.authenticateBearerToken(rawBearer);
-      auth.checkRateLimit(client.id);
+      const quota = auth.checkRateLimit(client.id, { kind: 'protocol' });
+      res.setHeader('X-RateLimit-Limit', String(quota.limit));
+      res.setHeader('X-RateLimit-Remaining', String(quota.remaining));
+      res.setHeader('X-RateLimit-Reset', String(quota.resetInSeconds));
 
       if (!security.isAppUnlockedState() && !client.allowWhileLocked) {
         sendJsonRpcError(
@@ -269,7 +288,7 @@ export function createMcpRouters(
     } catch (err) {
       if (err instanceof McpAuthError) {
         auth.recordDiagnosticsSample({ ok: false, code: err.code, message: err.message });
-        sendJsonRpcError(res, err.status, err.code, err.message, req.body);
+        sendJsonRpcError(res, err.status, err.code, err.message, req.body, err.extra);
         return;
       }
       const msg = err instanceof Error ? err.message : 'Internal MCP server error';
@@ -404,6 +423,32 @@ export function createMcpRouters(
     try {
       const diagnostics = auth.getDiagnostics((client) => allTools.filter((t) => isToolPermittedForClient(t, client)).length);
       res.json(diagnostics);
+    } catch (err) {
+      sendAdminError(res, err);
+    }
+  });
+
+  adminRouter.post('/mcp/diagnostics/self-test', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const report = auth.runSafeDiagnosticSelfTest(
+        allTools.length,
+        (client) => allTools.filter((t) => isToolPermittedForClient(t, client)).length
+      );
+      res.json(report);
+    } catch (err) {
+      sendAdminError(res, err);
+    }
+  });
+
+  adminRouter.get('/mcp/diagnostics/report', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const text = auth.buildRedactedDiagnosticReport(
+        allTools.length,
+        (client) => allTools.filter((t) => isToolPermittedForClient(t, client)).length
+      );
+      res.json({ report: text });
     } catch (err) {
       sendAdminError(res, err);
     }

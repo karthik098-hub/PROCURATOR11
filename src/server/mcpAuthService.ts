@@ -19,9 +19,13 @@ import type {
 import {
   buildPermissionsForPreset,
   isHardExcludedTarget,
+  MCP_RATE_LIMIT_MAX,
+  MCP_RATE_LIMIT_MIN,
   normalizePermissions,
+  type McpClientRateLimitStatus,
 } from '../shared/mcpTypes';
 import { newId, nowIso, ProcuratorDatabase } from './db';
+import { globalOperationCoordinator } from './operationCoordinator';
 import { SecurityService } from './securityService';
 
 export const MCP_SERVER_VERSION = '1.0.0';
@@ -84,11 +88,27 @@ function generateClientBearerToken(): {
   return { token, saltHex, hashHex, prefix };
 }
 
+export interface RateLimitCheckResult {
+  clientId: string;
+  used: number;
+  remaining: number;
+  limit: number;
+  resetInSeconds: number;
+  rejectedCount: number;
+}
+
 export class McpAuthService {
   private store: ProcuratorDatabase;
   private security: SecurityService;
   private tokenVerifyCache = new Map<string, { clientId: string; cachedAt: number }>();
-  private rateBuckets = new Map<string, number[]>();
+  private configCache: { value: McpServerConfig; cachedAt: number } | null = null;
+  private lastClientTouchMs = new Map<string, number>();
+  private lastSessionTouchMs = new Map<string, number>();
+  private protocolRateBuckets = new Map<string, number[]>();
+  private toolExecBuckets = new Map<string, number[]>();
+  private rejectedCounts = new Map<string, number>();
+  private totalRateLimitViolations = 0;
+  private lastCpuSample = { usage: process.cpuUsage(), timeMs: Date.now(), percent: 0 };
   private revisionCounter = 1;
   private unsubscribeSecurity: (() => void) | null = null;
   private lastRequestAt: string | null = null;
@@ -147,17 +167,24 @@ export class McpAuthService {
     return fresh;
   }
 
+  public isAppLocked(): boolean {
+    return !this.security.isAppUnlockedState();
+  }
+
   // ===========================================================================
   // 1. SERVER CONFIGURATION & LIFECYCLE (DISABLED BY DEFAULT)
   // ===========================================================================
 
   public getServerConfig(): McpServerConfig {
+    if (this.configCache && Date.now() - this.configCache.cachedAt < 3000) {
+      return this.configCache.value;
+    }
     const row = this.db
       .prepare('SELECT * FROM mcp_server_config WHERE id = ?')
       .get('default') as Record<string, unknown> | undefined;
     if (!row) {
       const ts = nowIso();
-      return {
+      const fallback: McpServerConfig = {
         id: 'default',
         enabled: false,
         httpEnabled: false,
@@ -171,8 +198,10 @@ export class McpAuthService {
         lastError: null,
         updatedAt: ts,
       };
+      this.configCache = { value: fallback, cachedAt: Date.now() };
+      return fallback;
     }
-    return {
+    const loaded: McpServerConfig = {
       id: String(row.id),
       enabled: Boolean(row.enabled),
       httpEnabled: Boolean(row.http_enabled),
@@ -180,15 +209,18 @@ export class McpAuthService {
       httpPort: Number(row.http_port || process.env.PORT || 3000),
       sessionTtlMinutes: Math.max(5, Math.min(1440, Number(row.session_ttl_minutes || 60))),
       maxPayloadBytes: Math.max(16384, Math.min(1048576, Number(row.max_payload_bytes || 262144))),
-      rateLimitPerMin: Math.max(5, Math.min(600, Number(row.rate_limit_per_min || 60))),
+      rateLimitPerMin: Math.max(MCP_RATE_LIMIT_MIN, Math.min(MCP_RATE_LIMIT_MAX, Number(row.rate_limit_per_min || 60))),
       auditRetentionDays: Math.max(1, Math.min(3650, Number(row.audit_retention_days || 90))),
       startedAt: row.started_at ? String(row.started_at) : null,
       lastError: row.last_error ? String(row.last_error) : null,
       updatedAt: String(row.updated_at),
     };
+    this.configCache = { value: loaded, cachedAt: Date.now() };
+    return loaded;
   }
 
   public updateServerConfig(patch: Partial<McpServerConfig>): McpServerConfig {
+    this.configCache = null;
     const cur = this.getServerConfig();
     const host = patch.httpHost !== undefined ? String(patch.httpHost).trim() : cur.httpHost;
     if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
@@ -197,6 +229,18 @@ export class McpAuthService {
         'INVALID_BIND_HOST',
         'MCP HTTP listener must remain bound to loopback (127.0.0.1, localhost, or ::1) for security.'
       );
+    }
+    let nextRateLimit = cur.rateLimitPerMin;
+    if (patch.rateLimitPerMin !== undefined) {
+      const rawLimit = Number(patch.rateLimitPerMin);
+      if (!Number.isFinite(rawLimit) || !Number.isInteger(rawLimit) || rawLimit < MCP_RATE_LIMIT_MIN || rawLimit > MCP_RATE_LIMIT_MAX) {
+        throw new McpAuthError(
+          400,
+          'INVALID_ARGUMENTS',
+          `MCP rate limit must be an integer between ${MCP_RATE_LIMIT_MIN} and ${MCP_RATE_LIMIT_MAX} requests per minute.`
+        );
+      }
+      nextRateLimit = rawLimit;
     }
     const next: McpServerConfig = {
       ...cur,
@@ -212,10 +256,7 @@ export class McpAuthService {
         patch.maxPayloadBytes !== undefined
           ? Math.max(16384, Math.min(1048576, Math.floor(Number(patch.maxPayloadBytes))))
           : cur.maxPayloadBytes,
-      rateLimitPerMin:
-        patch.rateLimitPerMin !== undefined
-          ? Math.max(5, Math.min(600, Math.floor(Number(patch.rateLimitPerMin))))
-          : cur.rateLimitPerMin,
+      rateLimitPerMin: nextRateLimit,
       auditRetentionDays:
         patch.auditRetentionDays !== undefined
           ? Math.max(1, Math.min(3650, Math.floor(Number(patch.auditRetentionDays))))
@@ -263,6 +304,7 @@ export class McpAuthService {
         next.updatedAt
       );
 
+    this.configCache = null;
     if (!next.enabled) {
       this.revokeAllActiveSessions('mcp_server_stopped');
       this.tokenVerifyCache.clear();
@@ -392,13 +434,65 @@ export class McpAuthService {
     }
   }
 
-  public getDiagnostics(countAuthorizedTools: (client: AuthenticatedMcpClient) => number): McpDiagnosticsPayload {
+  private sampleCpuPercent(): number {
+    const now = Date.now();
+    const elapsedMs = now - this.lastCpuSample.timeMs;
+    if (elapsedMs >= 500) {
+      const diff = process.cpuUsage(this.lastCpuSample.usage);
+      const totalCpuMs = (diff.user + diff.system) / 1000;
+      const pct = Math.round(Math.min(100, (totalCpuMs / elapsedMs) * 100) * 10) / 10;
+      this.lastCpuSample = { usage: process.cpuUsage(), timeMs: now, percent: pct };
+    }
+    return this.lastCpuSample.percent;
+  }
+
+  public getClientRateLimitSnapshot(clientId: string, clientName: string, limit: number): McpClientRateLimitStatus {
+    const now = Date.now();
+    const windowMs = 60_000;
+    const protoTs = (this.protocolRateBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
+    this.protocolRateBuckets.set(clientId, protoTs);
+    const toolTs = (this.toolExecBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
+    this.toolExecBuckets.set(clientId, toolTs);
+    const used = protoTs.length;
+    const remaining = Math.max(0, limit - used);
+    const resetInSeconds =
+      protoTs.length > 0 ? Math.max(1, Math.ceil((protoTs[0] + windowMs - now) / 1000)) : 0;
+    return {
+      clientId,
+      clientName,
+      used,
+      remaining,
+      limit,
+      resetInSeconds,
+      rejectedCount: this.rejectedCounts.get(clientId) || 0,
+      protocolRequestsPerMin: protoTs.length,
+      toolExecutionsPerMin: toolTs.length,
+    };
+  }
+
+  public getDiagnostics(countAuthorizedTools: (client: AuthenticatedMcpClient) => number = () => 0): McpDiagnosticsPayload {
     const status = this.getStatus(0);
     const avgLatencyMs =
       this.latencySamples.length > 0
         ? Math.round((this.latencySamples.reduce((a, b) => a + b, 0) / this.latencySamples.length) * 10) / 10
         : null;
+    let p95LatencyMs: number | null = null;
+    if (this.latencySamples.length > 0) {
+      const sorted = [...this.latencySamples].sort((a, b) => a - b);
+      const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+      p95LatencyMs = Math.round(sorted[idx] * 10) / 10;
+    }
+
     const clients = this.listClients();
+    const rateLimitStatusByClient = clients.map((c) =>
+      this.getClientRateLimitSnapshot(c.id, c.name, status.config.rateLimitPerMin)
+    );
+    const requestsPerMin = rateLimitStatusByClient.reduce((sum, r) => sum + r.protocolRequestsPerMin, 0);
+    const toolExecutionsPerMin = rateLimitStatusByClient.reduce((sum, r) => sum + r.toolExecutionsPerMin, 0);
+    const coord = globalOperationCoordinator.getDiagnostics();
+    const mem = process.memoryUsage();
+    const port = Number(process.env.PORT || status.config.httpPort || 3000);
+
     return {
       serverStatus: status.runtimeState,
       httpEndpointUrl: status.httpEndpointUrl,
@@ -409,7 +503,32 @@ export class McpAuthService {
       lastRequestStatus: this.lastRequestStatus,
       lastRequestTool: this.lastRequestTool,
       avgLatencyMs,
+      p95LatencyMs,
       totalRequestsRecorded: this.totalRequestsRecorded,
+      requestsPerMin,
+      toolExecutionsPerMin,
+      rateLimitViolations: this.totalRateLimitViolations,
+      rateLimitStatusByClient,
+      coordinator: {
+        activeOperations: coord.activeOperations,
+        pendingWrites: coord.pendingWrites,
+        contentionCount: coord.contentionCount,
+        timeoutCount: coord.timeoutCount,
+        conflictCount: coord.conflictCount,
+        guiSyncErrors: coord.guiSyncErrors,
+        guiConnected: coord.guiConnected,
+        windowVisible: coord.windowVisible,
+      },
+      runtime: {
+        backgroundCoreRunning: true,
+        guiRunning: coord.guiConnected,
+        listeningAddress: `${status.config.httpHost}:${port}`,
+        activeSessionsCount: status.activeSessionsCount,
+        rssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+        heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10,
+        cpuPercent: this.sampleCpuPercent(),
+        uptimeSec: Math.round(process.uptime()),
+      },
       recentErrors: [...this.recentErrors],
       authorizedToolsByClient: clients.map((c) => ({
         clientId: c.id,
@@ -434,6 +553,133 @@ export class McpAuthService {
             : 0,
       })),
     };
+  }
+
+  public runSafeDiagnosticSelfTest(
+    totalTools: number,
+    countAuthorizedTools: (client: AuthenticatedMcpClient) => number
+  ): {
+    ok: boolean;
+    timestamp: string;
+    checks: Array<{ id: string; label: string; ok: boolean; detail: string; latencyMs: number }>;
+  } {
+    const checks: Array<{ id: string; label: string; ok: boolean; detail: string; latencyMs: number }> = [];
+    const runCheck = (id: string, label: string, fn: () => { ok: boolean; detail: string }) => {
+      const s = Date.now();
+      try {
+        const res = fn();
+        checks.push({ id, label, ok: res.ok, detail: res.detail, latencyMs: Date.now() - s });
+      } catch (err) {
+        checks.push({
+          id,
+          label,
+          ok: false,
+          detail: err instanceof Error ? err.message : 'Check failed',
+          latencyMs: Date.now() - s,
+        });
+      }
+    };
+
+    runCheck('database', 'Database Availability & WAL Mode', () => {
+      const ping = this.store.ping();
+      const modeRow = this.db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+      return {
+        ok: ping,
+        detail: ping ? `SQLite reachable (journal=${modeRow?.journal_mode || 'unknown'}, schema v${this.store.getSchemaVersion()})` : 'SQLite ping failed',
+      };
+    });
+
+    runCheck('auth', 'Token Authentication & Isolation', () => {
+      let rejectedInvalid = false;
+      try {
+        this.authenticateBearerToken('pr_mcp_invalid_diagnostic_probe');
+      } catch (err) {
+        rejectedInvalid = err instanceof McpAuthError && err.status === 401;
+      }
+      const vaultBlocked = isHardExcludedTarget('safe_notes') && isHardExcludedTarget('vault');
+      return {
+        ok: rejectedInvalid && vaultBlocked,
+        detail: rejectedInvalid && vaultBlocked
+          ? 'Invalid tokens rejected (401) and Safe Notes Vault hard-excluded.'
+          : 'Auth or Vault exclusion check failed.',
+      };
+    });
+
+    runCheck('discovery', 'Tool Discovery Catalog', () => {
+      return {
+        ok: totalTools > 0,
+        detail: `${totalTools} MCP tools registered and ready for compact on-demand discovery.`,
+      };
+    });
+
+    runCheck('read_op', 'Non-Mutating Read Operation', () => {
+      const row = this.db.prepare('SELECT COUNT(*) as c FROM tasks WHERE deleted_at IS NULL').get() as { c: number };
+      return {
+        ok: typeof row?.c === 'number',
+        detail: `Read-only query verified cleanly (active tasks count readable without mutating user data).`,
+      };
+    });
+
+    runCheck('locked_access', 'Locked-State Policy', () => {
+      const clients = this.listClients();
+      const trusted = clients.filter((c) => c.status === 'active' && c.allowWhileLocked);
+      return {
+        ok: true,
+        detail:
+          trusted.length > 0
+            ? `${trusted.length} active client(s) authorized for locked-state ordinary access (${trusted.map((t) => t.name).join(', ')}).`
+            : 'No client currently enabled for locked-state access (default-deny enforced).',
+      };
+    });
+
+    runCheck('background', 'Background Core Runtime', () => {
+      const status = this.getStatus(totalTools);
+      const diag = this.getDiagnostics(countAuthorizedTools);
+      return {
+        ok: status.config.enabled && status.config.httpEnabled,
+        detail: status.config.enabled
+          ? `Loopback MCP active at ${diag.runtime.listeningAddress} (RSS ${diag.runtime.rssMb} MB, active ops ${diag.coordinator.activeOperations}).`
+          : 'MCP server is currently disabled in Settings.',
+      };
+    });
+
+    return {
+      ok: checks.every((c) => c.ok),
+      timestamp: nowIso(),
+      checks,
+    };
+  }
+
+  public buildRedactedDiagnosticReport(
+    totalTools: number,
+    countAuthorizedTools: (client: AuthenticatedMcpClient) => number
+  ): string {
+    const diag = this.getDiagnostics(countAuthorizedTools);
+    const selfTest = this.runSafeDiagnosticSelfTest(totalTools, countAuthorizedTools);
+    const cfg = this.getServerConfig();
+    const raw = JSON.stringify(
+      {
+        generatedAt: nowIso(),
+        serverVersion: MCP_SERVER_VERSION,
+        protocolVersion: diag.protocolVersion,
+        config: {
+          enabled: cfg.enabled,
+          httpEnabled: cfg.httpEnabled,
+          httpHost: cfg.httpHost,
+          httpPort: cfg.httpPort,
+          rateLimitPerMin: cfg.rateLimitPerMin,
+          sessionTtlMinutes: cfg.sessionTtlMinutes,
+          maxPayloadBytes: cfg.maxPayloadBytes,
+          auditRetentionDays: cfg.auditRetentionDays,
+        },
+        diagnostics: diag,
+        selfTest,
+      },
+      null,
+      2
+    );
+    // Defense-in-depth redaction of any bearer token / secret string
+    return raw.replace(/pr_mcp_[a-f0-9]{8,}/gi, '[REDACTED_MCP_TOKEN]');
   }
 
   // ===========================================================================
@@ -712,12 +958,12 @@ export class McpAuthService {
 
   public authenticateBearerToken(rawToken: string | null | undefined): AuthenticatedMcpClient {
     if (!rawToken || typeof rawToken !== 'string' || !rawToken.trim()) {
-      throw new McpAuthError(401, 'UNAUTHORIZED', 'Missing MCP bearer credential.');
+      throw new McpAuthError(401, 'CLIENT_UNAUTHORIZED', 'Missing MCP bearer credential.');
     }
     const token = rawToken.trim();
     const digest = crypto.createHash('sha256').update(token).digest('hex');
     const cached = this.tokenVerifyCache.get(digest);
-    if (cached && Date.now() - cached.cachedAt < 30_000) {
+    if (cached && Date.now() - cached.cachedAt < 120_000) {
       const client = this.getAuthenticatedClientById(cached.clientId);
       if (client && client.status === 'active') {
         this.touchClientUsed(client.id);
@@ -727,10 +973,17 @@ export class McpAuthService {
     }
 
     const activeRows = this.db
-      .prepare("SELECT id, token_hash, token_salt FROM mcp_clients WHERE status = 'active'")
-      .all() as Array<{ id: string; token_hash: string; token_salt: string }>;
+      .prepare("SELECT id, token_hash, token_salt, token_prefix FROM mcp_clients WHERE status = 'active'")
+      .all() as Array<{ id: string; token_hash: string; token_salt: string; token_prefix: string }>;
 
-    for (const row of activeRows) {
+    // Prioritize matching token_prefix so scrypt runs only once instead of blocking across all active clients
+    const tokenPrefix = `${token.slice(0, 14)}…`;
+    const orderedRows = [
+      ...activeRows.filter((r) => r.token_prefix === tokenPrefix),
+      ...activeRows.filter((r) => r.token_prefix !== tokenPrefix),
+    ];
+
+    for (const row of orderedRows) {
       try {
         const computed = hashTokenScrypt(token, row.token_salt);
         const a = Buffer.from(computed, 'hex');
@@ -748,10 +1001,14 @@ export class McpAuthService {
       }
     }
 
-    throw new McpAuthError(401, 'UNAUTHORIZED', 'Invalid or revoked MCP client credential.');
+    throw new McpAuthError(401, 'CLIENT_UNAUTHORIZED', 'Invalid or revoked MCP client credential.');
   }
 
   private touchClientUsed(clientId: string): void {
+    const now = Date.now();
+    const prev = this.lastClientTouchMs.get(clientId) || 0;
+    if (now - prev < 30_000) return;
+    this.lastClientTouchMs.set(clientId, now);
     try {
       this.db.prepare('UPDATE mcp_clients SET last_used_at = ? WHERE id = ?').run(nowIso(), clientId);
     } catch {
@@ -790,21 +1047,72 @@ export class McpAuthService {
     }
   }
 
-  public checkRateLimit(clientId: string): void {
+  public recordToolExecutionSample(clientId: string): void {
+    const now = Date.now();
+    const windowMs = 60_000;
+    const prev = (this.toolExecBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
+    prev.push(now);
+    this.toolExecBuckets.set(clientId, prev);
+  }
+
+  public checkRateLimit(clientId: string, opts?: { kind?: 'protocol' | 'tool' }): RateLimitCheckResult {
     const cfg = this.getServerConfig();
     const now = Date.now();
     const windowMs = 60_000;
-    const prev = (this.rateBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
+    const kind = opts?.kind || 'protocol';
+
+    if (kind === 'tool') {
+      // Tool invocations over HTTP already consumed 1 protocol slot; track tool executions separately for diagnostics
+      this.recordToolExecutionSample(clientId);
+      const proto = (this.protocolRateBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
+      const resetInSeconds = proto.length > 0 ? Math.max(1, Math.ceil((proto[0] + windowMs - now) / 1000)) : 0;
+      return {
+        clientId,
+        used: proto.length,
+        remaining: Math.max(0, cfg.rateLimitPerMin - proto.length),
+        limit: cfg.rateLimitPerMin,
+        resetInSeconds,
+        rejectedCount: this.rejectedCounts.get(clientId) || 0,
+      };
+    }
+
+    const prev = (this.protocolRateBuckets.get(clientId) || []).filter((ts) => now - ts < windowMs);
     if (prev.length >= cfg.rateLimitPerMin) {
-      this.rateBuckets.set(clientId, prev);
-      throw new McpAuthError(
-        429,
-        'RATE_LIMITED',
-        `Rate limit exceeded (${cfg.rateLimitPerMin} requests/min). Please retry shortly.`
-      );
+      this.protocolRateBuckets.set(clientId, prev);
+      const retryAfterSeconds = Math.max(1, Math.ceil((prev[0] + windowMs - now) / 1000));
+      const nextRejected = (this.rejectedCounts.get(clientId) || 0) + 1;
+      this.rejectedCounts.set(clientId, nextRejected);
+      this.totalRateLimitViolations += 1;
+      throw new McpAuthError(429, 'RATE_LIMITED', 'Request limit reached.', {
+        retryAfterSeconds,
+        used: prev.length,
+        remaining: 0,
+        limit: cfg.rateLimitPerMin,
+        resetInSeconds: retryAfterSeconds,
+        rejectedCount: nextRejected,
+      });
     }
     prev.push(now);
-    this.rateBuckets.set(clientId, prev);
+    this.protocolRateBuckets.set(clientId, prev);
+    const resetInSeconds = Math.max(1, Math.ceil((prev[0] + windowMs - now) / 1000));
+    return {
+      clientId,
+      used: prev.length,
+      remaining: Math.max(0, cfg.rateLimitPerMin - prev.length),
+      limit: cfg.rateLimitPerMin,
+      resetInSeconds,
+      rejectedCount: this.rejectedCounts.get(clientId) || 0,
+    };
+  }
+
+  public resetClientRateLimitBucketForTest(clientId?: string): void {
+    if (clientId) {
+      this.protocolRateBuckets.delete(clientId);
+      this.toolExecBuckets.delete(clientId);
+    } else {
+      this.protocolRateBuckets.clear();
+      this.toolExecBuckets.clear();
+    }
   }
 
   public createSession(clientId: string, transport: McpTransportKind, remoteInfo = '', explicitId?: string): McpSessionRecord {
@@ -861,7 +1169,12 @@ export class McpAuthService {
     if (expectedClientId && sess.clientId !== expectedClientId) {
       throw new McpAuthError(403, 'SESSION_MISMATCH', 'MCP session belongs to a different client.');
     }
-    this.db.prepare('UPDATE mcp_sessions SET last_seen_at = ? WHERE id = ?').run(nowIso(), sessionId);
+    const nowMs = Date.now();
+    const lastTouch = this.lastSessionTouchMs.get(sessionId) || 0;
+    if (nowMs - lastTouch >= 30_000) {
+      this.lastSessionTouchMs.set(sessionId, nowMs);
+      this.db.prepare('UPDATE mcp_sessions SET last_seen_at = ? WHERE id = ?').run(nowIso(), sessionId);
+    }
     return sess;
   }
 

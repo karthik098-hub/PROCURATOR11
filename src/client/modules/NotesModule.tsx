@@ -363,6 +363,9 @@ export const NotesModule: React.FC = () => {
   });
   const [pendingWritingRegion, setPendingWritingRegion] = useState<PendingWritingRegion | null>(null);
   const [saveState, setSaveState] = useState<'saved' | 'dirty' | 'saving'>('saved');
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
+  const [externalConflictNote, setExternalConflictNote] = useState<NoteRecord | null>(null);
   const [selectedObjId, setSelectedObjId] = useState<string | null>(null);
   const [boxSettingsObjId, setBoxSettingsObjId] = useState<string | null>(null);
   const [editedBoxIds, setEditedBoxIds] = useState<Set<string>>(new Set());
@@ -697,6 +700,12 @@ export const NotesModule: React.FC = () => {
     const nextKey = `${activeNote.id}:${activeNote.revision}`;
     if (loadedNoteIdRef.current !== nextKey) {
       const switchedNote = activeHydrationKeyRef.current !== activeNote.id;
+      // Never overwrite active unsaved human typing when an external update (e.g. Violet MCP) arrives!
+      if (!switchedNote && saveStateRef.current === 'dirty') {
+        setExternalConflictNote(activeNote);
+        return;
+      }
+      setExternalConflictNote(null);
       loadedNoteIdRef.current = nextKey;
       activeHydrationKeyRef.current = activeNote.id;
       const normalized = normalizeNoteDocument(activeNote.document);
@@ -863,7 +872,7 @@ export const NotesModule: React.FC = () => {
   );
 
   const saveCurrentNote = useCallback(
-    async (overrideTitle?: string, overrideDoc?: NoteDocumentPayload) => {
+    async (overrideTitle?: string, overrideDoc?: NoteDocumentPayload, forceOverwrite = false) => {
       if (!activeNote) return;
       setSaveState('saving');
       const flowHtml = flowEditorRef.current
@@ -879,38 +888,48 @@ export const NotesModule: React.FC = () => {
         writingRegions,
       });
       try {
-        const updatedRaw = await api.put<NoteRecord>(`/api/notes/${activeNote.id}`, {
+        const payload: Record<string, unknown> = {
           title: overrideTitle !== undefined ? overrideTitle : draftTitle,
           document: docToSave,
-          expectedRevision: activeNote.revision,
           editedBoxIds: Array.from(editedBoxIds),
-        });
+        };
+        if (!forceOverwrite) {
+          payload.expectedRevision = activeNote.revision;
+        }
+        const updatedRaw = await api.put<NoteRecord>(`/api/notes/${activeNote.id}`, payload);
         const updated = validateNoteRecordBoundary(updatedRaw);
         if (!updated) {
           throw new Error('Server returned an unexpected note response while saving.');
         }
         loadedNoteIdRef.current = `${updated.id}:${updated.revision}`;
+        setExternalConflictNote(null);
         setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
         setDraftDoc(normalizeNoteDocument(updated.document));
         setEditedBoxIds(new Set());
         setSaveState('saved');
       } catch (err) {
         setSaveState('dirty');
+        const httpErr = err as { status?: number; payload?: { latest?: NoteRecord } };
+        if (httpErr?.status === 409) {
+          const latestCandidate = httpErr.payload?.latest ? validateNoteRecordBoundary(httpErr.payload.latest) : null;
+          setExternalConflictNote(latestCandidate || activeNote);
+          toast('This note was updated elsewhere. Your edits are preserved — choose Keep My Edits or Reload Latest.', 'warning');
+          return;
+        }
         toast(err instanceof Error ? err.message : 'Save failed', 'error');
-        await loadAll();
       }
     },
-    [activeNote, draftDoc, draftTitle, editedBoxIds, collectCommittedWritingRegions, loadAll, toast]
+    [activeNote, draftDoc, draftTitle, editedBoxIds, collectCommittedWritingRegions, toast]
   );
 
-  // Debounced autosave (pauses cleanly while multi-image paste import is in progress)
+  // Debounced autosave (pauses cleanly while multi-image paste import or external conflict is active)
   useEffect(() => {
-    if (saveState !== 'dirty' || !activeNote || pasteImportState) return;
+    if (saveState !== 'dirty' || !activeNote || pasteImportState || externalConflictNote) return;
     const timer = setTimeout(() => {
       saveCurrentNote();
     }, 900);
     return () => clearTimeout(timer);
-  }, [saveState, activeNote, pasteImportState, saveCurrentNote]);
+  }, [saveState, activeNote, pasteImportState, externalConflictNote, saveCurrentNote]);
 
   // Flush unsaved ordinary note draft cleanly before Application Lock engages
   useEffect(() => {
@@ -5058,6 +5077,53 @@ export const NotesModule: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {externalConflictNote && (
+                <div
+                  className="mx-3 mt-2 px-3 py-2 rounded border flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: 'var(--pr-panel-alt-bg)',
+                    borderColor: 'var(--pr-warning)',
+                    color: 'var(--pr-text-primary)',
+                  }}
+                  role="alert"
+                  data-testid="note-external-conflict-banner"
+                >
+                  <span>
+                    This note was updated externally (rev {externalConflictNote.revision}). Your local edits are untouched.
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void saveCurrentNote(undefined, undefined, true)}
+                      className="pr-btn-accent px-2.5 py-1 text-xs"
+                    >
+                      Keep My Edits &amp; Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const latest = externalConflictNote;
+                        const normalized = normalizeNoteDocument(latest.document);
+                        loadedNoteIdRef.current = `${latest.id}:${latest.revision}`;
+                        setExternalConflictNote(null);
+                        setNotes((prev) => prev.map((n) => (n.id === latest.id ? latest : n)));
+                        setDraftTitle(latest.title);
+                        setDraftDoc(normalized);
+                        setEditedBoxIds(new Set());
+                        setSaveState('saved');
+                        if (flowEditorRef.current) {
+                          flowEditorRef.current.innerHTML = sanitizeHtmlSafe(normalized.flowHtml || '');
+                          void hydrateProtectedImagesInContainer(flowEditorRef.current);
+                        }
+                      }}
+                      className="pr-btn px-2.5 py-1 text-xs"
+                    >
+                      Reload Latest
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <EntityLinksBar entityType="note" entityId={activeNote.id} compact label="Linked Items & Backlinks" />
               <NoteLinkedComponentsBar noteId={activeNote.id} />

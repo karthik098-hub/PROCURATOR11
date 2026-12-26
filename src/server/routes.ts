@@ -246,16 +246,24 @@ import {
   renderPresentationToCachedPdf,
 } from './presentationRenderService';
 import {
+  endGuiSession,
   listQuickAccessEntries,
+  listSessionQuickAccess,
+  recordGuiSessionEngagement,
+  recordGuiSessionVisit,
   recordQuickAccessVisit,
   removeQuickAccessEntry,
+  removeSessionRecommendation,
   reorderPinnedQuickAccess,
+  resetLastSessionRecommendations,
   resetQuickAccessHistory,
   setQuickAccessHidden,
   setQuickAccessPinned,
+  startOrResumeGuiSession,
   type QuickAccessPinInput,
   type QuickAccessVisitInput,
 } from './quickAccessService';
+import { globalOperationCoordinator } from './operationCoordinator';
 import {
   clearSearchHistory,
   createSearchPreset,
@@ -604,8 +612,12 @@ export function createApiRouter(
   ): string => {
     const id = newId();
     db.prepare(
-      `INSERT INTO change_history (id, module, action, entity_type, entity_id, summary, before_json, after_json, reversible, undone, created_at, batch_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      `INSERT INTO change_history (
+         id, module, action, entity_type, entity_id, summary,
+         before_json, after_json, reversible, undone, created_at, batch_id,
+         operation_id, origin
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'human_gui')`
     ).run(
       id,
       moduleName,
@@ -617,11 +629,12 @@ export function createApiRouter(
       afterObj ? JSON.stringify(afterObj) : null,
       reversible ? 1 : 0,
       nowIso(),
-      batchId
+      batchId,
+      id
     );
-    // Keep most recent 100 operations
+    // Keep most recent 200 operations
     db.prepare(
-      `DELETE FROM change_history WHERE id NOT IN (SELECT id FROM change_history ORDER BY created_at DESC LIMIT 100)`
+      `DELETE FROM change_history WHERE id NOT IN (SELECT id FROM change_history ORDER BY created_at DESC LIMIT 200)`
     ).run();
     return id;
   };
@@ -1297,6 +1310,272 @@ export function createApiRouter(
   router.post('/quick-access/reset', (req: Request, res: Response) => {
     const { preservePins } = (req.body || {}) as { preservePins?: boolean };
     res.json(resetQuickAccessHistory(db, preservePins !== false));
+  });
+
+  // --- LAST-SESSION INTELLIGENT QUICK ACCESS ---
+  router.get('/quick-access/sessions', (req: Request, res: Response) => {
+    const viewParam = typeof req.query.view === 'string' ? req.query.view : 'last_session';
+    const view = viewParam === 'current_session' ? 'current_session' : 'last_session';
+    const limitParam = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : undefined;
+    const activeSessionId = typeof req.query.activeSessionId === 'string' ? req.query.activeSessionId : null;
+    res.json(
+      listSessionQuickAccess(db, {
+        view,
+        limit: Number.isFinite(limitParam) && (limitParam as number) > 0 ? Math.min(20, limitParam as number) : undefined,
+        activeSessionId,
+      })
+    );
+  });
+
+  router.post('/quick-access/session/start', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      reason?: 'launch' | 'unlock' | 'restore' | 'activity';
+      inactivityMinutes?: number;
+      forceNew?: boolean;
+      nowMs?: number;
+      nowIsoOverride?: string;
+    };
+    const nowIsoOverride =
+      typeof body.nowIsoOverride === 'string'
+        ? body.nowIsoOverride
+        : typeof body.nowMs === 'number' && Number.isFinite(body.nowMs)
+        ? new Date(body.nowMs).toISOString()
+        : undefined;
+    const result = startOrResumeGuiSession(db, {
+      reason: body.reason || 'launch',
+      inactivityMinutesOverride: typeof body.inactivityMinutes === 'number' ? body.inactivityMinutes : undefined,
+      forceNew: Boolean(body.forceNew),
+      nowIsoOverride,
+    });
+    res.json(result);
+  });
+
+  router.post('/quick-access/session/visit', (req: Request, res: Response) => {
+    const body = (req.body || {}) as QuickAccessVisitInput & {
+      sessionId?: string | null;
+      origin?: string;
+      nowMs?: number;
+      debounceMs?: number;
+    };
+    const visitedAt =
+      typeof body.visitedAt === 'string'
+        ? body.visitedAt
+        : typeof body.nowMs === 'number' && Number.isFinite(body.nowMs)
+        ? new Date(body.nowMs).toISOString()
+        : undefined;
+    const result = recordGuiSessionVisit(db, {
+      ...body,
+      visitedAt,
+      origin: body.origin || 'human_gui',
+    });
+    if (result.blocked) {
+      res.status(403).json({
+        error: 'Safe Notes and protected vault destinations are permanently excluded from Quick Access.',
+        code: 'VAULT_ISOLATION',
+      });
+      return;
+    }
+    res.json({
+      ...result,
+      ignored: !result.recorded && !result.debounced && !result.blocked,
+    });
+  });
+
+  router.post('/quick-access/session/engagement', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      sessionId?: string;
+      targetKey?: string;
+      deltaSeconds?: number;
+      activeSeconds?: number;
+      windowFocused?: boolean;
+      isFocused?: boolean;
+      isIdle?: boolean;
+      nowMs?: number;
+      nowIsoOverride?: string;
+    };
+    if (!body.sessionId || !body.targetKey) {
+      res.status(400).json({ error: 'sessionId and targetKey are required' });
+      return;
+    }
+    const nowIsoOverride =
+      typeof body.nowIsoOverride === 'string'
+        ? body.nowIsoOverride
+        : typeof body.nowMs === 'number' && Number.isFinite(body.nowMs)
+        ? new Date(body.nowMs).toISOString()
+        : undefined;
+    const result = recordGuiSessionEngagement(db, {
+      sessionId: String(body.sessionId),
+      targetKey: String(body.targetKey),
+      activeSeconds: Number(body.activeSeconds ?? body.deltaSeconds ?? 0),
+      isFocused: body.isFocused !== false && body.windowFocused !== false,
+      isIdle: Boolean(body.isIdle),
+      nowIsoOverride,
+    });
+    res.json({ ...result, recorded: result.updated });
+  });
+
+  router.post('/quick-access/session/end', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { sessionId?: string | null; reason?: string; nowMs?: number; nowIsoOverride?: string };
+    const nowIsoOverride =
+      typeof body.nowIsoOverride === 'string'
+        ? body.nowIsoOverride
+        : typeof body.nowMs === 'number' && Number.isFinite(body.nowMs)
+        ? new Date(body.nowMs).toISOString()
+        : undefined;
+    const result = endGuiSession(db, {
+      sessionId: body.sessionId ?? null,
+      reason: body.reason ? String(body.reason) : 'window_closed',
+      nowIsoOverride,
+    });
+    res.json(result);
+  });
+
+  router.delete('/quick-access/session/entry', (req: Request, res: Response) => {
+    const targetKey =
+      (typeof req.query.targetKey === 'string' && req.query.targetKey) ||
+      ((req.body || {}) as { targetKey?: string }).targetKey ||
+      '';
+    const sessionId =
+      (typeof req.query.sessionId === 'string' && req.query.sessionId) ||
+      ((req.body || {}) as { sessionId?: string }).sessionId ||
+      null;
+    if (!targetKey) {
+      res.status(400).json({ error: 'targetKey is required' });
+      return;
+    }
+    removeSessionRecommendation(db, targetKey, sessionId);
+    res.json(listSessionQuickAccess(db, { view: 'last_session' }));
+  });
+
+  router.post('/quick-access/session/reset', (req: Request, res: Response) => {
+    const { sessionId } = (req.body || {}) as { sessionId?: string | null };
+    resetLastSessionRecommendations(db, sessionId ?? null);
+    res.json(listSessionQuickAccess(db, { view: 'last_session' }));
+  });
+
+  // --- REAL-TIME COORDINATION EVENT STREAM (SSE) & LIVE GUI VIEW STATE ---
+  router.get('/events/stream', (req: Request, res: Response) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+
+    const sinceSeq = Number.parseInt(String(req.query.sinceSeq || '0'), 10) || 0;
+    const initialFeed = globalOperationCoordinator.getEventsSince(sinceSeq, 50);
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        latestSeq: initialFeed.latestSeq,
+        missed: initialFeed.events,
+        serverTime: nowIso(),
+      })}\n\n`
+    );
+
+    const unsubscribe = globalOperationCoordinator.subscribe((event) => {
+      // Never leak Safe Notes / Vault details over SSE
+      if (event.module === 'safe_notes' || event.entityType === 'safe_note') return;
+      try {
+        res.write(`id: ${event.seq}\nevent: change\ndata: ${JSON.stringify(event)}\n\n`);
+      } catch {
+        // Ignore broken pipe; cleanup fires on 'close'
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        unsubscribe();
+      }
+    }, 20_000);
+    if (typeof heartbeat.unref === 'function') {
+      heartbeat.unref();
+    }
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  router.get('/events/feed', (req: Request, res: Response) => {
+    const sinceSeq = Number.parseInt(String(req.query.sinceSeq || '0'), 10) || 0;
+    const limit = Math.max(1, Math.min(200, Number.parseInt(String(req.query.limit || '50'), 10) || 50));
+    const feed = globalOperationCoordinator.getEventsSince(sinceSeq, limit);
+    res.json({
+      latestSeq: feed.latestSeq,
+      events: feed.events.filter((e) => e.module !== 'safe_notes' && e.entityType !== 'safe_note'),
+    });
+  });
+
+  router.post('/gui/state', (req: Request, res: Response) => {
+    const b = (req.body || {}) as {
+      connected?: boolean;
+      guiConnected?: boolean;
+      activeTabId?: string | null;
+      activeModule?: string | null;
+      activeTitle?: string | null;
+      activeLocation?: {
+        key?: string;
+        moduleId?: string;
+        entityId?: string | null;
+        label?: string;
+        params?: Record<string, string | null | undefined>;
+      } | null;
+      tabs?: Array<{
+        id: string;
+        module?: string;
+        moduleId?: string;
+        title: string;
+        pinned?: boolean;
+        hasUnsavedChanges?: boolean;
+        location?: { entityId?: string | null; params?: Record<string, string | null | undefined> } | null;
+      }>;
+    };
+    if (b.connected === false || b.guiConnected === false) {
+      globalOperationCoordinator.markGuiDisconnected();
+      res.json({ ok: true });
+      return;
+    }
+    const sanitizedTabs = Array.isArray(b.tabs)
+      ? b.tabs.slice(0, 40).map((tab) => {
+          const mod = String(tab.moduleId || tab.module || 'home');
+          const isVault = mod === 'safe_notes' || mod === 'safe-notes';
+          return {
+            id: String(tab.id || ''),
+            moduleId: isVault ? 'home' : mod,
+            title: isVault ? 'Protected View' : String(tab.title || 'Workspace').slice(0, 120),
+            pinned: Boolean(tab.pinned),
+            isActive: Boolean(b.activeTabId && tab.id === b.activeTabId),
+            hasUnsavedChanges: Boolean(tab.hasUnsavedChanges),
+            entityId: isVault ? null : (tab.location?.entityId ?? null),
+            params: isVault ? undefined : tab.location?.params,
+          };
+        })
+      : [];
+    const rawActiveMod = String(b.activeModule || b.activeLocation?.moduleId || 'home');
+    const activeIsVault = rawActiveMod === 'safe_notes' || rawActiveMod === 'safe-notes';
+    globalOperationCoordinator.updateGuiViewState({
+      guiConnected: true,
+      windowVisible: true,
+      windowFocused: true,
+      activeTabId: b.activeTabId ? String(b.activeTabId) : null,
+      activeLocation: activeIsVault
+        ? { key: 'protected', moduleId: 'home', label: 'Protected View' }
+        : {
+            key: b.activeLocation?.key || rawActiveMod,
+            moduleId: rawActiveMod,
+            entityId: b.activeLocation?.entityId ?? null,
+            label: b.activeTitle ? String(b.activeTitle).slice(0, 120) : b.activeLocation?.label || rawActiveMod,
+            params: b.activeLocation?.params,
+          },
+      openTabs: sanitizedTabs,
+    });
+    res.json({ ok: true });
   });
 
   // --- IMPORTANT LINKS ---
@@ -2025,6 +2304,24 @@ export function createApiRouter(
       return;
     }
 
+    const expectedRev = (body as { expectedRevision?: unknown }).expectedRevision;
+    if (expectedRev !== undefined && expectedRev !== null && Number.isFinite(Number(expectedRev))) {
+      const currentRev = Number(existing.revision || 1);
+      if (Number(expectedRev) !== currentRev) {
+        res.status(409).json({
+          code: 'RECORD_CONFLICT',
+          error: 'RECORD_CONFLICT',
+          message: `Task was modified elsewhere (expected revision ${expectedRev}, current revision ${currentRev}).`,
+          currentRevision: currentRev,
+          expectedRevision: Number(expectedRev),
+          retryable: false,
+          latest: hydrateTasksWithMeta(db, [mapTask(existing)])[0],
+        });
+        return;
+      }
+    }
+
+    const opId = newId();
     let updated: ReturnType<typeof mapTask>;
     db.exec('BEGIN;');
     try {
@@ -2035,7 +2332,9 @@ export function createApiRouter(
              related_subject_id = ?, related_project_id = ?, related_event_id = ?,
              recurrence = ?, recurrence_config_json = ?, repeat_end_type = ?, repeat_end_date = ?,
              repeat_end_count = ?, paused = ?, target_duration_min = ?, category = ?, category_id = ?,
-             subcategory = ?, notes = ?, important_links_json = ?, auto_complete_on_subtasks = ?, updated_at = ?
+             subcategory = ?, notes = ?, important_links_json = ?, auto_complete_on_subtasks = ?,
+             revision = COALESCE(revision, 1) + 1, last_origin = 'human_gui', last_operation_id = ?,
+             updated_at = ?
          WHERE id = ?`
       ).run(
         title,
@@ -2065,6 +2364,7 @@ export function createApiRouter(
         nextNotes,
         nextImportantLinksJson,
         nextAutoComplete,
+        opId,
         ts,
         req.params.id
       );
@@ -2096,6 +2396,15 @@ export function createApiRouter(
       throw err;
     }
     safeReconcileSchedules();
+    globalOperationCoordinator.emit({
+      type: Boolean(completed) && !prevCompleted ? 'task.completed' : 'task.updated',
+      module: 'planner',
+      entityType: 'task',
+      entityId: req.params.id,
+      origin: 'human_gui',
+      operationId: opId,
+      summary: `Updated task "${updated.title}"`,
+    });
     res.json(updated);
   });
 
@@ -3260,14 +3569,16 @@ export function createApiRouter(
         ? computeResumedDeadlineIso(targetDurationSec, 0, Number.isFinite(startMs) ? startMs : Date.now())
         : null;
 
+    const startOpId = newId();
     db.prepare(
       `INSERT INTO active_sessions (
         id, title, subtitle, category, tracked_work_kind, activity_category_id, activity_subcategory_id,
         activity_id, subject_id, unit_id, topic_id, project_id, milestone_id, task_id, learning_item_id,
         revision_plan_id, revision_occurrence_index, resource_id, description,
         status, accumulated_sec, last_resumed_at, started_at, segments_json,
-        timer_mode, target_duration_sec, deadline_at, alert_enabled
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, '[]', ?, ?, ?, ?)`
+        timer_mode, target_duration_sec, deadline_at, alert_enabled,
+        revision, last_origin, last_operation_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 0, ?, ?, '[]', ?, ?, ?, ?, 1, 'human_gui', ?)`
     ).run(
       id,
       title,
@@ -3293,13 +3604,23 @@ export function createApiRouter(
       timerMode,
       targetDurationSec,
       deadlineAt,
-      alertEnabled
+      alertEnabled,
+      startOpId
     );
     if (b.activityId) {
       db.prepare("UPDATE planner_activities SET state = 'in_progress' WHERE id = ?").run(String(b.activityId));
     }
     const createdRow = db.prepare('SELECT * FROM active_sessions WHERE id = ?').get(id) as Record<string, unknown>;
     safeReconcileSchedules();
+    globalOperationCoordinator.emit({
+      type: 'activity.started',
+      module: 'study_log',
+      entityType: 'active_session',
+      entityId: id,
+      origin: 'human_gui',
+      operationId: startOpId,
+      summary: `Started "${title}"`,
+    });
     res.status(201).json(formatActiveSessionRow(createdRow));
   });
 
@@ -3323,11 +3644,24 @@ export function createApiRouter(
     if (Number.isFinite(lastMs) && Number.isFinite(nowMs) && nowMs > lastMs) {
       segments.push({ startIso: String(row.last_resumed_at), endIso: pauseIso });
     }
+    const pauseOpId = newId();
     db.prepare(
-      "UPDATE active_sessions SET status = 'paused', accumulated_sec = ?, deadline_at = NULL, segments_json = ? WHERE id = ?"
-    ).run(totalSec, JSON.stringify(segments), String(row.id));
+      `UPDATE active_sessions
+       SET status = 'paused', accumulated_sec = ?, deadline_at = NULL, segments_json = ?,
+           revision = COALESCE(revision, 1) + 1, last_origin = 'human_gui', last_operation_id = ?
+       WHERE id = ?`
+    ).run(totalSec, JSON.stringify(segments), pauseOpId, String(row.id));
     const updatedRow = db.prepare('SELECT * FROM active_sessions WHERE id = ?').get(String(row.id)) as Record<string, unknown>;
     safeReconcileSchedules();
+    globalOperationCoordinator.emit({
+      type: 'activity.paused',
+      module: 'study_log',
+      entityType: 'active_session',
+      entityId: String(row.id),
+      origin: 'human_gui',
+      operationId: pauseOpId,
+      summary: `Paused "${String(row.title || 'Activity')}"`,
+    });
     res.json(formatActiveSessionRow(updatedRow));
   });
 
@@ -3355,13 +3689,24 @@ export function createApiRouter(
             Number.isFinite(resumeMs) ? resumeMs : Date.now()
           )
         : null;
-    db.prepare("UPDATE active_sessions SET status = 'running', last_resumed_at = ?, deadline_at = ? WHERE id = ?").run(
-      ts,
-      newDeadlineAt,
-      String(row.id)
-    );
+    const resumeOpId = newId();
+    db.prepare(
+      `UPDATE active_sessions
+       SET status = 'running', last_resumed_at = ?, deadline_at = ?,
+           revision = COALESCE(revision, 1) + 1, last_origin = 'human_gui', last_operation_id = ?
+       WHERE id = ?`
+    ).run(ts, newDeadlineAt, resumeOpId, String(row.id));
     const updatedRow = db.prepare('SELECT * FROM active_sessions WHERE id = ?').get(String(row.id)) as Record<string, unknown>;
     safeReconcileSchedules();
+    globalOperationCoordinator.emit({
+      type: 'activity.resumed',
+      module: 'study_log',
+      entityType: 'active_session',
+      entityId: String(row.id),
+      origin: 'human_gui',
+      operationId: resumeOpId,
+      summary: `Resumed "${String(row.title || 'Activity')}"`,
+    });
     res.json(formatActiveSessionRow(updatedRow));
   });
 
@@ -3540,6 +3885,15 @@ export function createApiRouter(
     }
 
     safeReconcileSchedules();
+    globalOperationCoordinator.emit({
+      type: 'activity.finished',
+      module: 'study_log',
+      entityType: 'active_session',
+      entityId: String(row.id),
+      origin: 'human_gui',
+      operationId: newId(),
+      summary: `Finished "${String(row.title || 'Activity')}"`,
+    });
     res.json(payload);
   });
 
@@ -8603,6 +8957,24 @@ export function createApiRouter(
       ) as ProjectMilestone[];
       const prevMilestones = parseJsonSafe<ProjectMilestone[]>(String(existing.milestones_json), []);
 
+      const expectedRev = (b as { expectedRevision?: unknown }).expectedRevision;
+      if (expectedRev !== undefined && expectedRev !== null && Number.isFinite(Number(expectedRev))) {
+        const currentRev = Number(existing.revision || 1);
+        if (Number(expectedRev) !== currentRev) {
+          res.status(409).json({
+            code: 'RECORD_CONFLICT',
+            error: 'RECORD_CONFLICT',
+            message: `Project was modified elsewhere (expected revision ${expectedRev}, current revision ${currentRev}).`,
+            currentRevision: currentRev,
+            expectedRevision: Number(expectedRev),
+            retryable: false,
+            latest: mapProject(existing),
+          });
+          return;
+        }
+      }
+
+      const projectOpId = newId();
       const ts = nowIso();
       db.prepare(
         `UPDATE projects SET
@@ -8612,7 +8984,9 @@ export function createApiRouter(
           domains_json = ?, tags_json = ?, tools_used_json = ?, ai_methods_json = ?,
           progress_mode = ?, manual_progress = ?, estimated_budget_paise = ?,
           overview_json = ?, domain_specs_json = ?, section_config_json = ?,
-          archived = ?, last_activity_at = ?, updated_at = ?
+          archived = ?, last_activity_at = ?,
+          revision = COALESCE(revision, 1) + 1, last_origin = 'human_gui', last_operation_id = ?,
+          updated_at = ?
          WHERE id = ?`
       ).run(
         b.title !== undefined ? String(b.title).trim() : String(existing.title),
@@ -8650,6 +9024,7 @@ export function createApiRouter(
         b.sectionConfig !== undefined ? JSON.stringify(b.sectionConfig) : String(existing.section_config_json || '{}'),
         b.archived !== undefined ? (b.archived ? 1 : 0) : Number(existing.archived || 0),
         ts,
+        projectOpId,
         ts,
         req.params.id
       );
@@ -8708,6 +9083,15 @@ export function createApiRouter(
 
       logChange('Projects', 'update', 'project', String(req.params.id), `Updated project "${b.title || existing.title}"`);
       safeReconcileSchedules();
+      globalOperationCoordinator.emit({
+        type: 'project.updated',
+        module: 'projects',
+        entityType: 'project',
+        entityId: String(req.params.id),
+        origin: 'human_gui',
+        operationId: projectOpId,
+        summary: `Updated project "${String(b.title || existing.title)}"`,
+      });
       res.json(mapProject(db.prepare('SELECT * FROM projects WHERE id = ?').get(req.params.id) as Record<string, unknown>));
     } catch (err) {
       handleProjectErr(res, err);
@@ -12206,13 +12590,18 @@ export function createApiRouter(
     // Optimistic concurrency guard: reject stale save overwriting newer revision
     if (contentRow && b.expectedRevision !== undefined && b.expectedRevision < contentRow.revision) {
       res.status(409).json({
+        code: 'RECORD_CONFLICT',
         error: 'CONFLICT',
-        message: 'This note was updated elsewhere. Reloading latest revision.',
+        message: 'This note was updated elsewhere. Choose whether to keep your edits or reload the latest revision.',
+        currentRevision: contentRow.revision,
+        expectedRevision: b.expectedRevision,
+        retryable: false,
         latest: hydrateNote(existing),
       });
       return;
     }
 
+    const noteOpId = newId();
     const ts = nowIso();
     const nextTitle = b.title !== undefined ? b.title.trim() || 'Untitled Note' : String(existing.title);
     const nextFolderId = b.folderId !== undefined ? b.folderId : (existing.folder_id as string | null);
@@ -12220,11 +12609,17 @@ export function createApiRouter(
 
     db.exec('BEGIN;');
     try {
-      db.prepare('UPDATE notes SET title = ?, folder_id = ?, pinned = ?, shared_content_id = ?, updated_at = ? WHERE id = ?').run(
+      db.prepare(
+        `UPDATE notes
+         SET title = ?, folder_id = ?, pinned = ?, shared_content_id = ?,
+             last_origin = 'human_gui', last_operation_id = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
         nextTitle,
         nextFolderId,
         nextPinned,
         contentId,
+        noteOpId,
         ts,
         req.params.id
       );
@@ -12294,7 +12689,18 @@ export function createApiRouter(
       throw err;
     }
 
-    res.json(hydrateNote(db.prepare('SELECT * FROM notes WHERE id = ?').get(req.params.id) as Record<string, unknown>));
+    const hydratedNote = hydrateNote(db.prepare('SELECT * FROM notes WHERE id = ?').get(req.params.id) as Record<string, unknown>);
+    logChange('Notes', 'update', 'note', req.params.id, `Updated note "${nextTitle}"`);
+    globalOperationCoordinator.emit({
+      type: 'note.updated',
+      module: 'notes',
+      entityType: 'note',
+      entityId: req.params.id,
+      origin: 'human_gui',
+      operationId: noteOpId,
+      summary: `Updated note "${nextTitle}"`,
+    });
+    res.json(hydratedNote);
   });
 
   // CRITICAL PART V.10: Idempotent transactional promotion of a Text Box into a Shared Child Note!

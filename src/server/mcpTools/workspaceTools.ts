@@ -6,6 +6,7 @@ import { resolveActiveCategory } from '../categoryService';
 import { newId, nowIso } from '../db';
 import { createEntityLink, isValidLocalDate, isVaultEntityId, ALLOWED_LINKABLE_TYPES } from '../integrationService';
 import { McpAuthError } from '../mcpAuthService';
+import { globalOperationCoordinator } from '../operationCoordinator';
 import {
   clampLimit,
   clampOffset,
@@ -33,6 +34,8 @@ function mapProjectRow(r: Record<string, unknown>) {
     importantLinks: parseJsonSafe<Array<Record<string, unknown>>>(String(r.important_links_json), []),
     logs: parseJsonSafe<Array<Record<string, unknown>>>(String(r.logs_json), []),
     ideasProblems: parseJsonSafe<Array<Record<string, unknown>>>(String(r.ideas_problems_json), []),
+    revision: Number(r.revision ?? 1),
+    lastOrigin: r.last_origin ? String(r.last_origin) : 'human_gui',
     createdAt: String(r.created_at),
     updatedAt: r.updated_at ? String(r.updated_at) : String(r.created_at),
   };
@@ -386,6 +389,23 @@ export function buildWorkspaceTools(rt: McpToolRuntime): McpToolDefinition[] {
           | Record<string, unknown>
           | undefined;
         if (!existing) throw new McpAuthError(404, 'NOT_FOUND', 'Project not found.');
+        if (args.expectedRevision !== undefined) {
+          globalOperationCoordinator.assertRevision({
+            module: 'projects',
+            entityType: 'project',
+            entityId: id,
+            expectedRevision: Number(args.expectedRevision),
+            currentRevision: Number(existing.revision ?? 1),
+            lastOrigin: (existing.last_origin ? String(existing.last_origin) : 'human_gui') as
+              | 'human_gui'
+              | 'violet_mcp'
+              | 'other_mcp_client'
+              | 'scheduled_system'
+              | 'internal_system',
+            origin: ctx.origin || 'violet_mcp',
+            operationId: ctx.operationId || newId(),
+          });
+        }
         const newStatus = args.status ? String(args.status) : String(existing.status);
         if (!PROJECT_STATUSES.includes(newStatus as ProjectStatus)) {
           throw new McpAuthError(400, 'VALIDATION', 'Invalid project status.');
@@ -394,7 +414,7 @@ export function buildWorkspaceTools(rt: McpToolRuntime): McpToolDefinition[] {
         const ts = nowIso();
         rt.db
           .prepare(
-            `UPDATE projects SET title = ?, category = ?, objective = ?, requirements = ?, current_stage = ?, status = ?, priority = ?, start_date = ?, target_date = ?, updated_at = ?
+            `UPDATE projects SET title = ?, category = ?, objective = ?, requirements = ?, current_stage = ?, status = ?, priority = ?, start_date = ?, target_date = ?, revision = COALESCE(revision, 1) + 1, last_origin = ?, last_operation_id = ?, updated_at = ?
              WHERE id = ?`
           )
           .run(
@@ -407,6 +427,8 @@ export function buildWorkspaceTools(rt: McpToolRuntime): McpToolDefinition[] {
             args.priority !== undefined ? String(args.priority) : String(existing.priority),
             args.startDate !== undefined ? (args.startDate ? String(args.startDate) : null) : (existing.start_date ? String(existing.start_date) : null),
             args.targetDate !== undefined ? (args.targetDate ? String(args.targetDate) : null) : (existing.target_date ? String(existing.target_date) : null),
+            ctx.origin || 'violet_mcp',
+            ctx.operationId || null,
             ts,
             id
           );

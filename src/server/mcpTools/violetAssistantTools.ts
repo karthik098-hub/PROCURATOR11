@@ -379,9 +379,11 @@ export function buildVioletAssistantTools(
         })).filter((c) => c.permittedToolCount > 0 || c.id === 'discovery');
 
         const totalPermitted = Array.from(counts.values()).reduce((s, n) => s + n, 0);
+        const schemaVersion = `v2.11-${allTools.length}-${totalPermitted}`;
         return {
           data: {
             clientName: freshClient.name,
+            schemaVersion,
             totalPermittedTools: totalPermitted,
             categories,
             nextStepHint: 'Call discover_tools(category=...) to list matching tools, then get_tool_schema(toolNames=[...]) before invoking.',
@@ -404,6 +406,7 @@ export function buildVioletAssistantTools(
         module: z.string().max(40).optional(),
         operation: z.string().max(30).optional(),
         search: z.string().max(100).optional(),
+        query: z.string().max(100).optional(),
         readOnlyOnly: z.boolean().optional(),
         requiresApproval: z.boolean().optional(),
         includeSchema: z.boolean().optional(),
@@ -416,7 +419,7 @@ export function buildVioletAssistantTools(
         const catFilter = args.category ? String(args.category).trim().toLowerCase() : '';
         const modFilter = args.module ? String(args.module).trim().toLowerCase() : '';
         const opFilter = args.operation ? (String(args.operation).trim().toLowerCase() as McpOperationId) : '';
-        const q = args.search ? String(args.search).trim().toLowerCase() : '';
+        const q = (args.search || args.query) ? String(args.search || args.query).trim().toLowerCase() : '';
         const readOnlyOnly = Boolean(args.readOnlyOnly);
         const includeSchema = Boolean(args.includeSchema);
         const limit = clampLimit(args.limit, includeSchema ? 5 : 20, includeSchema ? 10 : 50);
@@ -438,21 +441,38 @@ export function buildVioletAssistantTools(
           return true;
         });
 
-        const page = matched.slice(offset, offset + limit).map((t) => ({
-          name: t.name,
-          title: t.title,
-          category: resolveToolCategory(t),
-          module: t.module,
-          operation: t.action,
-          readOnlyHint: Boolean(t.readOnlyHint),
-          requiresApproval: Boolean(t.requiresApproval),
-          destructiveHint: Boolean(t.destructiveHint),
-          description: t.description,
-          ...(includeSchema ? { inputSchema: buildToolJsonSchema(t) } : {}),
-        }));
+        const inferOperationType = (t: McpToolDefinition): 'read' | 'create' | 'update' | 'delete' | 'control' => {
+          if (t.readOnlyHint || t.action === 'read' || t.action === 'search') return 'read';
+          if (t.action === 'delete' || t.destructiveHint) return 'delete';
+          if (t.action === 'create') return 'create';
+          if (t.action === 'start' || t.action === 'stop' || t.name.includes('navigate') || t.name.includes('tab')) {
+            return 'control';
+          }
+          return 'update';
+        };
+
+        const page = matched.slice(offset, offset + limit).map((t) => {
+          const fullSchema = buildToolJsonSchema(t);
+          const requiredArgs = Array.isArray(fullSchema.required) ? (fullSchema.required as string[]) : [];
+          return {
+            name: t.name,
+            title: t.title,
+            category: resolveToolCategory(t),
+            module: t.module,
+            operation: t.action,
+            operationType: inferOperationType(t),
+            requiredArgs,
+            readOnlyHint: Boolean(t.readOnlyHint),
+            requiresApproval: Boolean(t.requiresApproval),
+            destructiveHint: Boolean(t.destructiveHint),
+            description: t.description,
+            ...(includeSchema ? { inputSchema: fullSchema } : {}),
+          };
+        });
 
         return {
           data: {
+            schemaVersion: `v2.11-${allTools.length}`,
             tools: page,
             count: page.length,
             totalMatched: matched.length,
@@ -473,12 +493,20 @@ export function buildVioletAssistantTools(
       readOnlyHint: true,
       anyAuthenticatedClient: true,
       inputShape: {
-        toolNames: z.array(z.string().min(1).max(80)).min(1).max(6),
+        toolNames: z.array(z.string().min(1).max(80)).min(1).max(6).optional(),
+        toolName: z.string().min(1).max(80).optional(),
       },
       handler: async (args, ctx) => {
         const allTools = getAllTools();
         const freshClient = rt.auth.getAuthenticatedClientById(ctx.client.id) || ctx.client;
-        const requested = Array.isArray(args.toolNames) ? args.toolNames.map(String) : [];
+        const requested = Array.isArray(args.toolNames)
+          ? args.toolNames.map(String)
+          : args.toolName
+            ? [String(args.toolName)]
+            : [];
+        if (requested.length === 0) {
+          throw new McpAuthError(400, 'INVALID_ARGUMENTS', 'Provide toolNames array or toolName.');
+        }
         const byName = new Map(allTools.map((t) => [t.name, t]));
 
         const schemas: Array<Record<string, unknown>> = [];
@@ -494,22 +522,39 @@ export function buildVioletAssistantTools(
             unavailable.push({ name, reason: 'PERMISSION_DENIED' });
             continue;
           }
+          const jsonSchema = buildToolJsonSchema(tool);
           schemas.push({
             name: tool.name,
             title: tool.title,
             category: resolveToolCategory(tool),
             module: tool.module,
             operation: tool.action,
+            operationType: tool.readOnlyHint
+              ? 'read'
+              : tool.destructiveHint || tool.action === 'delete'
+                ? 'delete'
+                : tool.action === 'create'
+                  ? 'create'
+                  : tool.action === 'start' || tool.action === 'stop'
+                    ? 'control'
+                    : 'update',
+            requiredArgs: Array.isArray(jsonSchema.required) ? jsonSchema.required : [],
             readOnlyHint: Boolean(tool.readOnlyHint),
             requiresApproval: Boolean(tool.requiresApproval),
             destructiveHint: Boolean(tool.destructiveHint),
             description: tool.description,
-            inputSchema: buildToolJsonSchema(tool),
+            inputSchema: jsonSchema,
           });
         }
 
+        const single = schemas.length === 1 ? schemas[0] : null;
         return {
-          data: { schemas, unavailable },
+          data: {
+            schemaVersion: `v2.11-${allTools.length}`,
+            ...(single ? { requiredArgs: single.requiredArgs, operationType: single.operationType, name: single.name } : {}),
+            schemas,
+            unavailable,
+          },
           auditSummary: `Retrieved schemas for ${schemas.length} tool(s)`,
         };
       },

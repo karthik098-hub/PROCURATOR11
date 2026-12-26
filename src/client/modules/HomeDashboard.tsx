@@ -108,6 +108,9 @@ export const HomeDashboard: React.FC = () => {
     effectiveAppearance,
     getWidgetThemeVars,
     quickAccess,
+    sessionQuickAccess,
+    refreshSessionQuickAccess,
+    activeGuiSessionId,
     pinQuickAccessTarget,
     hideQuickAccessEntry,
     removeQuickAccessEntry,
@@ -316,7 +319,8 @@ export const HomeDashboard: React.FC = () => {
 
   useEffect(() => {
     loadDashboardData();
-  }, [loadDashboardData, dataRevision]);
+    void refreshSessionQuickAccess();
+  }, [loadDashboardData, refreshSessionQuickAccess, dataRevision, activeGuiSessionId]);
 
   useEffect(() => {
     if (!habitMenuState) return;
@@ -816,15 +820,26 @@ export const HomeDashboard: React.FC = () => {
       {/* LEFT REGION (~67%): 6 Widgets (3 cols x 2 aligned bands) + 8 Compact Square Shortcuts */}
       <div className="home-left" data-testid="home-left">
         <div className="home-six">
-          {/* 1. QUICK ACCESS (Col 1, Upper — preserves exact 4-visible-row scrollable height) */}
+          {/* 1. QUICK ACCESS (Col 1, Upper — Last-Session intelligent recommendations + Pinned) */}
           {!hidden.has('quick-access') && (() => {
             const qaPrefs = {
-              mode: preferences.quickAccessPreferences?.mode || 'most_used',
+              mode: preferences.quickAccessPreferences?.mode || 'last_session',
               windowDays: preferences.quickAccessPreferences?.windowDays ?? 30,
               trackExactPages: preferences.quickAccessPreferences?.trackExactPages ?? true,
               paused: preferences.quickAccessPreferences?.paused ?? false,
               excludedModules: preferences.quickAccessPreferences?.excludedModules || [],
+              maxShortcuts: preferences.quickAccessPreferences?.maxShortcuts ?? 8,
+              sessionInactivityMinutes: preferences.quickAccessPreferences?.sessionInactivityMinutes ?? 30,
             };
+
+            const isSessionMode = qaPrefs.mode === 'last_session' || qaPrefs.mode === 'current_session';
+            const pinnedItems = isSessionMode ? sessionQuickAccess?.pinned || [] : [];
+            const recommendedItems = isSessionMode
+              ? sessionQuickAccess?.recommendations || []
+              : quickAccess.slice(0, qaPrefs.maxShortcuts);
+            const totalDisplayed = isSessionMode
+              ? pinnedItems.length + recommendedItems.length
+              : recommendedItems.length;
 
             const openQuickAccessItem = (qa: QuickAccessEntry) => {
               if (qa.availability !== 'active') {
@@ -836,6 +851,120 @@ export const HomeDashboard: React.FC = () => {
                 params: qa.params,
                 label: qa.label,
               });
+            };
+
+            const removeSessionItem = async (targetKey: string) => {
+              try {
+                await api.del(
+                  `/api/quick-access/session/entry?targetKey=${encodeURIComponent(targetKey)}${
+                    sessionQuickAccess?.sourceSessionId
+                      ? `&sessionId=${encodeURIComponent(sessionQuickAccess.sourceSessionId)}`
+                      : ''
+                  }`
+                );
+                await refreshSessionQuickAccess();
+                toast('Removed from Last Session recommendations', 'info');
+              } catch {
+                toast('Could not remove shortcut', 'error');
+              }
+            };
+
+            const resetLastSession = async () => {
+              try {
+                await api.post('/api/quick-access/session/reset', {
+                  sessionId: sessionQuickAccess?.sourceSessionId || null,
+                });
+                await refreshSessionQuickAccess();
+                toast('Last Session recommendations cleared (Pinned shortcuts preserved)', 'success');
+              } catch {
+                toast('Could not reset Last Session recommendations', 'error');
+              }
+            };
+
+            const renderQaRow = (qa: QuickAccessEntry, fromSession = false) => {
+              const countVal = fromSession
+                ? qa.visitCount
+                : qaPrefs.windowDays === 'all'
+                ? qa.visitCount
+                : qa.windowVisitCount;
+              const isUnavailable = qa.availability !== 'active';
+              return (
+                <div
+                  key={`${fromSession ? 's-' : ''}${qa.targetKey || qa.route}`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setQaMenu({
+                      entry: qa,
+                      x: Math.min(window.innerWidth - 190, Math.max(8, e.clientX)),
+                      y: Math.min(window.innerHeight - 170, Math.max(8, e.clientY)),
+                    });
+                  }}
+                  className={`group flex items-center gap-1 rounded hover:bg-[var(--pr-panel-alt-bg)] transition-colors ${
+                    isUnavailable ? 'opacity-65' : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openQuickAccessItem(qa)}
+                    className="flex-1 min-w-0 text-left px-2 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                    title={qa.parentBreadcrumb ? `${qa.parentBreadcrumb} › ${qa.label}` : qa.label}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1 min-w-0">
+                        {qa.pinned && (
+                          <Pin className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--pr-accent)' }} />
+                        )}
+                        {isUnavailable && (
+                          <AlertTriangle className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--pr-warning)' }} />
+                        )}
+                        <span className="truncate font-medium">{qa.label}</span>
+                      </div>
+                      {qa.parentBreadcrumb && (
+                        <div className="text-[10px] truncate leading-tight" style={{ color: 'var(--pr-text-muted)' }}>
+                          {qa.parentBreadcrumb}
+                        </div>
+                      )}
+                    </div>
+                    <span
+                      className="text-[10px] font-mono-tabular shrink-0"
+                      style={{ color: 'var(--pr-text-secondary)' }}
+                    >
+                      {qa.pinned && countVal === 0 ? 'Pin' : `${countVal}×`}
+                    </span>
+                  </button>
+                  {fromSession && !qa.pinned ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void removeSessionItem(qa.targetKey);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 mr-0.5 rounded hover:bg-[var(--pr-button-hover)] cursor-pointer shrink-0"
+                      title="Remove from session recommendations"
+                      aria-label={`Remove ${qa.label}`}
+                    >
+                      <X className="w-3 h-3" style={{ color: 'var(--pr-text-secondary)' }} />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                        setQaMenu({
+                          entry: qa,
+                          x: Math.min(window.innerWidth - 190, Math.max(8, rect.left - 140)),
+                          y: Math.min(window.innerHeight - 170, Math.max(8, rect.bottom + 4)),
+                        });
+                      }}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 mr-0.5 rounded hover:bg-[var(--pr-button-hover)] cursor-pointer shrink-0"
+                      aria-label={`Actions for ${qa.label}`}
+                    >
+                      <MoreVertical className="w-3 h-3" style={{ color: 'var(--pr-text-secondary)' }} />
+                    </button>
+                  )}
+                </div>
+              );
             };
 
             return (
@@ -850,6 +979,27 @@ export const HomeDashboard: React.FC = () => {
                     <h2 className="font-display font-semibold text-[13px] truncate" style={{ color: 'var(--pr-heading)' }}>
                       Quick Access
                     </h2>
+                    {isSessionMode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextMode: QuickAccessMode =
+                            qaPrefs.mode === 'last_session' ? 'current_session' : 'last_session';
+                          void updatePreferences({
+                            quickAccessPreferences: { ...qaPrefs, mode: nextMode },
+                          }).then(() => refreshSessionQuickAccess(nextMode));
+                        }}
+                        className="text-[10px] px-1.5 py-0.5 rounded border cursor-pointer shrink-0"
+                        style={{
+                          backgroundColor: 'var(--pr-panel-alt-bg)',
+                          borderColor: 'var(--pr-border)',
+                          color: 'var(--pr-text-secondary)',
+                        }}
+                        title="Toggle between Last Session and This Session"
+                      >
+                        {qaPrefs.mode === 'current_session' ? 'This Session' : 'Last Session'}
+                      </button>
+                    )}
                     {qaPrefs.paused && (
                       <span className="text-[10px] px-1 py-0.5 rounded" style={{ backgroundColor: 'var(--pr-panel-alt-bg)', color: 'var(--pr-text-muted)' }}>
                         Paused
@@ -858,7 +1008,7 @@ export const HomeDashboard: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     <span className="text-[11px] font-mono-tabular" style={{ color: 'var(--pr-text-secondary)' }}>
-                      {quickAccess.length}/7
+                      {totalDisplayed}/{qaPrefs.maxShortcuts}
                     </span>
                     <button
                       type="button"
@@ -882,38 +1032,91 @@ export const HomeDashboard: React.FC = () => {
                     <div className="grid grid-cols-2 gap-1.5">
                       <select
                         value={qaPrefs.mode}
-                        onChange={(e) =>
-                          updatePreferences({
-                            quickAccessPreferences: { ...qaPrefs, mode: e.target.value as QuickAccessMode },
-                          })
-                        }
-                        className="pr-input text-[11px] py-1 px-1.5"
-                        aria-label="Quick Access ranking mode"
-                      >
-                        <option value="most_used">Most Used</option>
-                        <option value="recently_used">Recent</option>
-                        <option value="hybrid">Hybrid</option>
-                        <option value="pinned_only">Pinned Only</option>
-                      </select>
-                      <select
-                        value={String(qaPrefs.windowDays)}
                         onChange={(e) => {
-                          const v = e.target.value;
-                          const nextWin: QuickAccessWindow =
-                            v === 'all' ? 'all' : (Number.parseInt(v, 10) as 7 | 30 | 90);
-                          updatePreferences({
-                            quickAccessPreferences: { ...qaPrefs, windowDays: nextWin },
+                          const nextMode = e.target.value as QuickAccessMode;
+                          void updatePreferences({
+                            quickAccessPreferences: { ...qaPrefs, mode: nextMode },
+                          }).then(() => {
+                            if (nextMode === 'last_session' || nextMode === 'current_session') {
+                              void refreshSessionQuickAccess(nextMode);
+                            }
                           });
                         }}
                         className="pr-input text-[11px] py-1 px-1.5"
-                        aria-label="Quick Access time window"
+                        aria-label="Quick Access ranking mode"
                       >
-                        <option value="7">7 days</option>
-                        <option value="30">30 days</option>
-                        <option value="90">90 days</option>
-                        <option value="all">All time</option>
+                        <option value="last_session">Last Session</option>
+                        <option value="current_session">This Session</option>
+                        <option value="most_used">Most Used (All)</option>
+                        <option value="recently_used">Recent (All)</option>
+                        <option value="hybrid">Hybrid</option>
+                        <option value="pinned_only">Pinned Only</option>
                       </select>
+                      {isSessionMode ? (
+                        <select
+                          value={String(qaPrefs.maxShortcuts)}
+                          onChange={(e) => {
+                            const maxShortcuts = Number.parseInt(e.target.value, 10) || 8;
+                            void updatePreferences({
+                              quickAccessPreferences: { ...qaPrefs, maxShortcuts },
+                            }).then(() => refreshSessionQuickAccess());
+                          }}
+                          className="pr-input text-[11px] py-1 px-1.5"
+                          aria-label="Max Quick Access shortcuts"
+                        >
+                          <option value="5">Up to 5 items</option>
+                          <option value="8">Up to 8 items</option>
+                          <option value="12">Up to 12 items</option>
+                        </select>
+                      ) : (
+                        <select
+                          value={String(qaPrefs.windowDays)}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            const nextWin: QuickAccessWindow =
+                              v === 'all' ? 'all' : (Number.parseInt(v, 10) as 7 | 30 | 90);
+                            updatePreferences({
+                              quickAccessPreferences: { ...qaPrefs, windowDays: nextWin },
+                            });
+                          }}
+                          className="pr-input text-[11px] py-1 px-1.5"
+                          aria-label="Quick Access time window"
+                        >
+                          <option value="7">7 days</option>
+                          <option value="30">30 days</option>
+                          <option value="90">90 days</option>
+                          <option value="all">All time</option>
+                        </select>
+                      )}
                     </div>
+                    {isSessionMode && (
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-[10px]" style={{ color: 'var(--pr-text-secondary)' }}>
+                          <span>Session timeout</span>
+                          <select
+                            value={String(qaPrefs.sessionInactivityMinutes)}
+                            onChange={(e) => {
+                              const mins = Number.parseInt(e.target.value, 10) || 30;
+                              void updatePreferences({
+                                quickAccessPreferences: { ...qaPrefs, sessionInactivityMinutes: mins },
+                              });
+                            }}
+                            className="pr-input text-[10px] py-0.5 px-1"
+                          >
+                            <option value="15">15 min</option>
+                            <option value="30">30 min</option>
+                            <option value="60">60 min</option>
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void resetLastSession()}
+                          className="pr-btn px-2 py-0.5 text-[10px]"
+                        >
+                          Reset Last Session
+                        </button>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between gap-2">
                       <button
                         type="button"
@@ -943,83 +1146,43 @@ export const HomeDashboard: React.FC = () => {
                 )}
 
                 <div className="home-widget-body space-y-1">
-                  {quickAccess.length === 0 ? (
+                  {isSessionMode ? (
+                    totalDisplayed === 0 ? (
+                      <p className="text-xs py-2" style={{ color: 'var(--pr-text-secondary)' }}>
+                        {qaPrefs.mode === 'current_session'
+                          ? 'Pages you open during this session will appear here automatically.'
+                          : 'Your most-used pages, semesters, projects, and settings from your previous session appear here.'}
+                      </p>
+                    ) : (
+                      <>
+                        {pinnedItems.length > 0 && (
+                          <div className="space-y-0.5">
+                            <div className="px-2 pt-0.5 text-[10px] uppercase tracking-wide" style={{ color: 'var(--pr-text-muted)' }}>
+                              Pinned
+                            </div>
+                            {pinnedItems.map((qa) => renderQaRow(qa, false))}
+                          </div>
+                        )}
+                        {recommendedItems.length > 0 && (
+                          <div className="space-y-0.5">
+                            {pinnedItems.length > 0 && (
+                              <div className="px-2 pt-1 text-[10px] uppercase tracking-wide" style={{ color: 'var(--pr-text-muted)' }}>
+                                {qaPrefs.mode === 'current_session' ? 'This Session' : 'Last Session'}
+                              </div>
+                            )}
+                            {recommendedItems.map((qa) => renderQaRow(qa, true))}
+                          </div>
+                        )}
+                      </>
+                    )
+                  ) : recommendedItems.length === 0 ? (
                     <p className="text-xs py-2" style={{ color: 'var(--pr-text-secondary)' }}>
                       {qaPrefs.mode === 'pinned_only'
                         ? 'No pinned shortcuts yet. Pin any page from the navigation bar.'
                         : 'Most visited internal pages, semesters, subjects, and folders appear here automatically.'}
                     </p>
                   ) : (
-                    quickAccess.slice(0, 7).map((qa) => {
-                      const countVal = qaPrefs.windowDays === 'all' ? qa.visitCount : qa.windowVisitCount;
-                      const isUnavailable = qa.availability !== 'active';
-                      return (
-                        <div
-                          key={qa.targetKey || qa.route}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            setQaMenu({
-                              entry: qa,
-                              x: Math.min(window.innerWidth - 190, Math.max(8, e.clientX)),
-                              y: Math.min(window.innerHeight - 170, Math.max(8, e.clientY)),
-                            });
-                          }}
-                          className={`group flex items-center gap-1 rounded hover:bg-[var(--pr-panel-alt-bg)] transition-colors ${
-                            isUnavailable ? 'opacity-65' : ''
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => openQuickAccessItem(qa)}
-                            className="flex-1 min-w-0 text-left px-2 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer"
-                            title={
-                              qa.parentBreadcrumb
-                                ? `${qa.parentBreadcrumb} › ${qa.label}`
-                                : qa.label
-                            }
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1 min-w-0">
-                                {qa.pinned && (
-                                  <Pin className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--pr-accent)' }} />
-                                )}
-                                {isUnavailable && (
-                                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--pr-warning)' }} />
-                                )}
-                                <span className="truncate font-medium">{qa.label}</span>
-                              </div>
-                              {qa.parentBreadcrumb && (
-                                <div className="text-[10px] truncate leading-tight" style={{ color: 'var(--pr-text-muted)' }}>
-                                  {qa.parentBreadcrumb}
-                                </div>
-                              )}
-                            </div>
-                            <span
-                              className="text-[10px] font-mono-tabular shrink-0"
-                              style={{ color: 'var(--pr-text-secondary)' }}
-                            >
-                              {qa.pinned && countVal === 0 ? 'Pin' : `${countVal}×`}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                              setQaMenu({
-                                entry: qa,
-                                x: Math.min(window.innerWidth - 190, Math.max(8, rect.left - 140)),
-                                y: Math.min(window.innerHeight - 170, Math.max(8, rect.bottom + 4)),
-                              });
-                            }}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 mr-0.5 rounded hover:bg-[var(--pr-button-hover)] cursor-pointer shrink-0"
-                            aria-label={`Actions for ${qa.label}`}
-                          >
-                            <MoreVertical className="w-3 h-3" style={{ color: 'var(--pr-text-secondary)' }} />
-                          </button>
-                        </div>
-                      );
-                    })
+                    recommendedItems.map((qa) => renderQaRow(qa, false))
                   )}
                 </div>
               </section>

@@ -562,6 +562,24 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const currentLocation = useMemo(() => getCurrentLocation(navHistory), [navHistory]);
   const activeModule = currentLocation.moduleId;
+  // Navigation history is canonical for the selected tab. Synchronize tab metadata
+  // for every route change, including Back/Forward, startup restore and lock scrubs.
+  useEffect(() => {
+    tabHistoriesRef.current.set(activeTabId, navHistory);
+    setTabs((prev) => {
+      const tab = prev.find((item) => item.id === activeTabId);
+      if (!tab || (tab.location === currentLocation && tab.moduleId === currentLocation.moduleId)) return prev;
+      const destinationChanged = tab.location.key !== currentLocation.key || tab.location.label !== currentLocation.label;
+      return prev.map((item) => item.id === activeTabId
+        ? {
+            ...item,
+            moduleId: currentLocation.moduleId,
+            location: currentLocation,
+            title: destinationChanged ? currentLocation.label || MODULE_LABELS[currentLocation.moduleId] : item.title,
+          }
+        : item);
+    });
+  }, [activeTabId, navHistory, currentLocation]);
   const activeEntityId = currentLocation.entityId ?? null;
   const canGoBack = canNavigateBack(navHistory);
   const canGoForward = canNavigateForward(navHistory);
@@ -1693,17 +1711,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       tabHistoriesRef.current.set(activeTabId, nextHist);
       return nextHist;
     });
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === activeTabId
-          ? {
-              ...t,
-              location: getCurrentLocation(navHistoryRef.current),
-              title: patch.label || t.title,
-            }
-          : t
-      )
-    );
+    // Committed history is synchronized to the selected tab by the effect above.
   }, [activeTabId]);
 
   const openNewTab = useCallback((moduleId: ModuleId = 'home', opts?: NavigateOptions & { title?: string; pin?: boolean }) => {
@@ -1880,7 +1888,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
       execute();
     },
-    [captureCurrentScroll, findBlockingGuard, restoreScrollPosition, trackVisit]
+    [activeTabId, captureCurrentScroll, findBlockingGuard, restoreScrollPosition, trackVisit]
   );
 
   const runOfflineNotificationLifecycleSync = useCallback(async () => {

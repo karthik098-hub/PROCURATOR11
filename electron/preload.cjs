@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('procuratorDesktop', {
   reportStartupProgress: (stage, message, meta) =>
     ipcRenderer.invoke('procurator:startup-progress', { stage, message, ...(meta || {}) }),
   reportStartupFailed: (failure) => ipcRenderer.invoke('procurator:startup-failed', failure || {}),
+  logModuleEvent: (event) => ipcRenderer.invoke('procurator:log-module-event', event || {}),
   getStartupState: () => ipcRenderer.invoke('procurator:get-startup-state'),
   getDiagnostics: () => ipcRenderer.invoke('procurator:get-diagnostics'),
   retryStartup: () => ipcRenderer.invoke('procurator:retry-startup'),

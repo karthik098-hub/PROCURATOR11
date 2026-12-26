@@ -1011,6 +1011,7 @@ export const BlocEditor2D: React.FC<BlocEditor2DProps> = ({
     if (!presentationMode || !presentationAutoplay) return;
     const ms = Math.max(2000, (activePlan?.autoplaySeconds || 5) * 1000);
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setPresentationInOverview(false);
       setPresentationTempFocusId(null);
       setPresentationStep((prev) => {

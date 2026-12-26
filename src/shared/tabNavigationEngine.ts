@@ -149,3 +149,46 @@ export function restoreClosedTabSnapshot(
   };
   return { tab, history };
 }
+
+export const MAX_LIVE_BACKGROUND_TABS = 3;
+
+/**
+ * Enforce an LRU live-DOM budget for background tabs so opening many tabs never causes
+ * runaway RAM/CPU usage or background network storms:
+ * - The active tab is never suspended.
+ * - Any tab with unsaved changes (`hasUnsavedChanges === true`) is never suspended.
+ * - Up to `maxLiveBackgroundTabs` most-recently-used inactive tabs stay mounted for instant switching.
+ * - Older inactive clean tabs are marked `isSuspended: true` while preserving their full
+ *   `location`, `title`, `moduleId`, and independent Back/Forward history.
+ */
+export function applyBackgroundTabSuspension(
+  tabs: TabItem[],
+  activeTabId: string,
+  maxLiveBackgroundTabs: number = MAX_LIVE_BACKGROUND_TABS
+): TabItem[] {
+  const budget = Math.max(0, maxLiveBackgroundTabs);
+  const eligibleBackground = tabs
+    .filter((t) => t.id !== activeTabId && !t.hasUnsavedChanges)
+    .sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0));
+
+  const keepLiveIds = new Set<string>([activeTabId]);
+  for (const t of tabs) {
+    if (t.hasUnsavedChanges) {
+      keepLiveIds.add(t.id);
+    }
+  }
+  for (let i = 0; i < Math.min(budget, eligibleBackground.length); i++) {
+    keepLiveIds.add(eligibleBackground[i].id);
+  }
+
+  let changed = false;
+  const next = tabs.map((t) => {
+    const shouldSuspend = !keepLiveIds.has(t.id);
+    if (Boolean(t.isSuspended) === shouldSuspend) return t;
+    changed = true;
+    return { ...t, isSuspended: shouldSuspend };
+  });
+
+  return changed ? next : tabs;
+}
+

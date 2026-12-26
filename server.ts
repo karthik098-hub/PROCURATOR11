@@ -123,16 +123,26 @@ export async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = resolveDistDir();
+    const assetsPrefix = path.resolve(distDir, 'assets') + path.sep;
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {
           const lower = filePath.toLowerCase();
+          if (lower.endsWith('index.html')) {
+            // Never cache index.html so upgrades always point to current hashed JS chunks
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            return;
+          }
           if (lower.endsWith('.wasm')) {
             res.setHeader('Content-Type', 'application/wasm');
-          } else if (lower.endsWith('.mjs')) {
+          } else if (lower.endsWith('.mjs') || lower.endsWith('.js')) {
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
           } else if (lower.endsWith('.bcmap')) {
             res.setHeader('Content-Type', 'application/octet-stream');
+          }
+          if (path.resolve(filePath).startsWith(assetsPrefix)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })
@@ -144,6 +154,8 @@ export async function startServer() {
       res.status(404).end('Asset not found');
     });
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
@@ -156,6 +168,8 @@ export async function startServer() {
       );
       resolve({ app, store, port: PORT });
     });
+    httpServer.keepAliveTimeout = 65_000;
+    httpServer.headersTimeout = 66_000;
     httpServer.on('error', (err) => {
       reject(err);
     });

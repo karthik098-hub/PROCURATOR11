@@ -2214,6 +2214,7 @@ export const BlocSpace3D: React.FC<BlocSpace3DProps> = ({
     if (!presentationMode || !presAutoplay || presInOverview || presentationSteps.length === 0) return;
     const delayMs = Math.max(2000, (activePresentationPlan?.autoplaySeconds || 5) * 1000);
     const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setPresStepIdx((prev) => {
         if (prev >= presentationSteps.length - 1) {
           setPresAutoplay(false);

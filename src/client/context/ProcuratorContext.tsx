@@ -27,6 +27,7 @@ import {
 import type { LockScreenAppearance, SecurityStatus } from '../../shared/securityTypes';
 import type { ClosedTabItem, TabItem, TabOperatingMode, WindowClosePreference } from '../../shared/tabTypes';
 import {
+  applyBackgroundTabSuspension,
   buildClosedTabSnapshot,
   resolveStartupWorkspaceModule,
   restoreClosedTabSnapshot,
@@ -90,6 +91,7 @@ import {
   subscribeLockSignals,
 } from '../api';
 import { revokeAllTrackedObjectUrls } from '../services/authenticatedFiles';
+import { moduleLoaderRegistry } from '../services/moduleLoader';
 import {
   drainPendingNativeEvents,
   handleProtocolActivation,
@@ -410,6 +412,19 @@ export const TabScopeProvider: React.FC<{ tabId: string; children: React.ReactNo
   children,
 }) => <TabScopeContext.Provider value={tabId}>{children}</TabScopeContext.Provider>;
 
+/**
+ * Returns true when the calling component is inside the currently active tab
+ * (or outside any TabScopeProvider, such as global overlays/header).
+ * Hidden background tabs receive `false` so they can pause non-essential timers,
+ * animations, and background data refetches until reactivated.
+ */
+export function useIsTabActive(): boolean {
+  const ctx = useContext(ProcuratorContext);
+  const scopeTabId = useContext(TabScopeContext);
+  if (!scopeTabId || !ctx) return true;
+  return ctx.activeTabId === scopeTabId;
+}
+
 export const MODULE_LABELS: Record<ModuleId, string> = {
   home: 'Home',
   planner: 'Planner',
@@ -585,18 +600,33 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [sessionQuickAccess, setSessionQuickAccess] = useState<SessionQuickAccessResponse | null>(null);
   const pendingProtocolActivationRef = useRef<ProtocolActivationPayload | null>(null);
   const offlineReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const navSeqRef = useRef<number>(0);
+  const visitTrackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastRoutePrefTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appLockedRef = useRef(appLocked);
   appLockedRef.current = appLocked;
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
 
+  useEffect(() => {
+    return () => {
+      if (visitTrackTimerRef.current) clearTimeout(visitTrackTimerRef.current);
+      if (lastRoutePrefTimerRef.current) clearTimeout(lastRoutePrefTimerRef.current);
+      if (offlineReconcileTimerRef.current) clearTimeout(offlineReconcileTimerRef.current);
+    };
+  }, []);
+
   const currentLocation = useMemo(() => getCurrentLocation(navHistory), [navHistory]);
   const activeModule = currentLocation.moduleId;
   // Navigation history is canonical for the selected tab. Synchronize tab metadata
-  // for every route change, including Back/Forward, startup restore and lock scrubs.
+  // for every route change, including Back/Forward, startup restore and lock scrubs,
+  // and enforce LRU background tab suspension without touching dirty tabs.
   useEffect(() => {
     tabHistoriesRef.current.set(activeTabId, navHistory);
-    setTabs((prev) => syncTabsWithActiveLocation(prev, activeTabId, currentLocation, MODULE_LABELS));
+    setTabs((prev) => {
+      const synced = syncTabsWithActiveLocation(prev, activeTabId, currentLocation, MODULE_LABELS);
+      return applyBackgroundTabSuspension(synced, activeTabId);
+    });
   }, [activeTabId, navHistory, currentLocation]);
   const activeEntityId = currentLocation.entityId ?? null;
   const canGoBack = canNavigateBack(navHistory);
@@ -947,6 +977,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const loadWorkspaceBootstrap = useCallback(
     async (restoreRoute = true, opts?: { signal?: AbortSignal; timeoutMs?: number }) => {
+      const bootNavSeq = navSeqRef.current;
       const reqOpts = { signal: opts?.signal, timeoutMs: opts?.timeoutMs ?? 15_000 };
       const [data, catList] = await Promise.all([
         api.get<{
@@ -1018,7 +1049,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setStudySections(validSections);
     workspaceLoadedRef.current = true;
 
-    if (restoreRoute) {
+    if (restoreRoute && navSeqRef.current === bootNavSeq) {
       const skipRestoreOnce = consumeSkipRestoreLastViewOnce();
       const prefs = data.preferences || DEFAULT_PREFERENCES;
       const initialMod = resolveStartupWorkspaceModule(prefs, MODULE_LABELS, skipRestoreOnce);
@@ -1027,6 +1058,8 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           label: MODULE_LABELS[initialMod] || 'Home',
         })
       );
+      navSeqRef.current += 1;
+      moduleLoaderRegistry.beginNavigation(initialMod);
       tabHistoriesRef.current.set(activeTabIdRef.current, initialHist);
       setNavHistory(initialHist);
     }
@@ -1700,6 +1733,8 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     (loc: NavLocation, skipTrack?: boolean) => {
       // NEVER record Safe Notes / sensitive views in quick access or persistent lastVisitedRoute
       if (loc.sensitive) return;
+      const capturedSeq = navSeqRef.current;
+
       if (!skipTrack && loc.moduleId !== 'home') {
         const canonical = buildCanonicalQuickAccessTarget(loc, {
           trackExactPages: preferences.quickAccessPreferences?.trackExactPages !== false,
@@ -1720,34 +1755,56 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               label: canonical.label,
               parentBreadcrumb: canonical.parentBreadcrumb,
             };
-            api
-              .post<QuickAccessEntry[]>('/api/quick-access/visit', visitPayload)
-              .then((qa) => setQuickAccess(qa))
-              .catch(() => {});
-            api
-              .post<{ sessionId: string }>('/api/quick-access/session/visit', {
-                ...visitPayload,
-                sessionId: activeGuiSessionIdRef.current,
-                origin: 'human_gui',
-              })
-              .then((res) => {
-                if (res?.sessionId && res.sessionId !== activeGuiSessionIdRef.current) {
-                  activeGuiSessionIdRef.current = res.sessionId;
-                  setActiveGuiSessionId(res.sessionId);
-                }
-              })
-              .catch(() => {});
+            // Coalesce rapid navigation bursts (180ms) so fast module switching never saturates
+            // the local HTTP/1.1 connection pool while lazy JS chunks are loading.
+            if (visitTrackTimerRef.current) clearTimeout(visitTrackTimerRef.current);
+            visitTrackTimerRef.current = setTimeout(() => {
+              visitTrackTimerRef.current = null;
+              if (appLockedRef.current || navSeqRef.current !== capturedSeq) return;
+              api
+                .post<QuickAccessEntry[]>('/api/quick-access/visit', visitPayload, { timeoutMs: 8_000 })
+                .then((qa) => {
+                  if (!appLockedRef.current) setQuickAccess(qa);
+                })
+                .catch(() => {});
+              api
+                .post<{ sessionId: string }>(
+                  '/api/quick-access/session/visit',
+                  {
+                    ...visitPayload,
+                    sessionId: activeGuiSessionIdRef.current,
+                    origin: 'human_gui',
+                  },
+                  { timeoutMs: 8_000 }
+                )
+                .then((res) => {
+                  if (!appLockedRef.current && res?.sessionId && res.sessionId !== activeGuiSessionIdRef.current) {
+                    activeGuiSessionIdRef.current = res.sessionId;
+                    setActiveGuiSessionId(res.sessionId);
+                  }
+                })
+                .catch(() => {});
+            }, 180);
           }
         }
       }
-      api
-        .put<AppPreferences>('/api/preferences', { lastVisitedRoute: loc.moduleId })
-        .then(() => {
-          setPreferences((prev) =>
-            prev.lastVisitedRoute === loc.moduleId ? prev : { ...prev, lastVisitedRoute: loc.moduleId }
-          );
-        })
-        .catch(() => {});
+
+      // Debounce lastVisitedRoute persistence so rapid module switching doesn't fire N concurrent
+      // PUT /api/preferences requests or trigger redundant full-context preference re-renders.
+      if (lastRoutePrefTimerRef.current) clearTimeout(lastRoutePrefTimerRef.current);
+      lastRoutePrefTimerRef.current = setTimeout(() => {
+        lastRoutePrefTimerRef.current = null;
+        if (appLockedRef.current || navSeqRef.current !== capturedSeq) return;
+        api
+          .put<AppPreferences>('/api/preferences', { lastVisitedRoute: loc.moduleId }, { timeoutMs: 8_000 })
+          .then(() => {
+            if (navSeqRef.current !== capturedSeq) return;
+            setPreferences((prev) =>
+              prev.lastVisitedRoute === loc.moduleId ? prev : { ...prev, lastVisitedRoute: loc.moduleId }
+            );
+          })
+          .catch(() => {});
+      }, 450);
     },
     [preferences.quickAccessPreferences?.trackExactPages]
   );
@@ -1796,13 +1853,14 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const updateCurrentLocation = useCallback((patch: Partial<Omit<NavLocation, 'key' | 'moduleId'>>) => {
+    const currentTabId = activeTabIdRef.current;
     setNavHistory((prev) => {
       const nextHist = updateCurrentNavLocation(prev, patch);
-      tabHistoriesRef.current.set(activeTabId, nextHist);
+      tabHistoriesRef.current.set(currentTabId, nextHist);
       return nextHist;
     });
     // Committed history is synchronized to the selected tab by the effect above.
-  }, [activeTabId]);
+  }, []);
 
   const openNewTab = useCallback((moduleId: ModuleId = 'home', opts?: NavigateOptions & { title?: string; pin?: boolean }) => {
     tabHistoriesRef.current.set(activeTabIdRef.current, navHistoryRef.current);
@@ -1824,8 +1882,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       lastActiveAt: Date.now(),
     };
     const initialHist = createInitialNavState(loc);
+    navSeqRef.current += 1;
+    moduleLoaderRegistry.beginNavigation(moduleId);
     tabHistoriesRef.current.set(tabId, initialHist);
-    setTabs((prev) => [...prev, newTab]);
+    activeTabIdRef.current = tabId;
+    navHistoryRef.current = initialHist;
+    setTabs((prev) => applyBackgroundTabSuspension([...prev, newTab], tabId));
     setActiveTabId(tabId);
     setNavHistory(initialHist);
     return tabId;
@@ -1837,11 +1899,21 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     tabHistoriesRef.current.set(currentActiveId, navHistoryRef.current);
     const targetTab = tabsRef.current.find((t) => t.id === tabId);
     if (!targetTab) return;
-    setActiveTabId(tabId);
     const hist = tabHistoriesRef.current.get(tabId) || createInitialNavState(targetTab.location);
+    const targetLoc = getCurrentLocation(hist);
+    navSeqRef.current += 1;
+    moduleLoaderRegistry.beginNavigation(targetLoc.moduleId);
     tabHistoriesRef.current.set(tabId, hist);
+    activeTabIdRef.current = tabId;
+    navHistoryRef.current = hist;
+    setActiveTabId(tabId);
     setNavHistory(hist);
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, isSuspended: false, lastActiveAt: Date.now() } : t)));
+    setTabs((prev) =>
+      applyBackgroundTabSuspension(
+        prev.map((t) => (t.id === tabId ? { ...t, isSuspended: false, lastActiveAt: Date.now() } : t)),
+        tabId
+      )
+    );
   }, []);
 
   const performCloseTab = useCallback((tabId: string) => {
@@ -1856,19 +1928,31 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
     const closingSnapshot = buildClosedTabSnapshot(closingTab, tabHistoriesRef.current.get(tabId));
     const newTabs = currentTabs.filter((t) => t.id !== tabId);
-    setTabs(newTabs);
     setRecentlyClosedTabs((prev) => [closingSnapshot, ...prev].slice(0, 20));
     tabHistoriesRef.current.delete(tabId);
 
     if (tabId === currentActiveId) {
       const nextTab = newTabs[Math.max(0, idx - 1)];
       if (nextTab) {
-        setActiveTabId(nextTab.id);
         const hist = tabHistoriesRef.current.get(nextTab.id) || createInitialNavState(nextTab.location);
+        const nextLoc = getCurrentLocation(hist);
+        navSeqRef.current += 1;
+        moduleLoaderRegistry.beginNavigation(nextLoc.moduleId);
         tabHistoriesRef.current.set(nextTab.id, hist);
+        activeTabIdRef.current = nextTab.id;
+        navHistoryRef.current = hist;
+        setActiveTabId(nextTab.id);
         setNavHistory(hist);
+        setTabs(
+          applyBackgroundTabSuspension(
+            newTabs.map((t) => (t.id === nextTab.id ? { ...t, isSuspended: false, lastActiveAt: Date.now() } : t)),
+            nextTab.id
+          )
+        );
+        return;
       }
     }
+    setTabs(applyBackgroundTabSuspension(newTabs, currentActiveId));
   }, []);
 
   const closeTab = useCallback(
@@ -1929,8 +2013,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     tabHistoriesRef.current.set(activeTabIdRef.current, navHistoryRef.current);
     const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const { tab: restoredTab, history: restoredHist } = restoreClosedTabSnapshot(lastClosed, tabId);
+    navSeqRef.current += 1;
+    moduleLoaderRegistry.beginNavigation(restoredTab.moduleId);
     tabHistoriesRef.current.set(tabId, restoredHist);
-    setTabs((prev) => [...prev, restoredTab]);
+    activeTabIdRef.current = tabId;
+    navHistoryRef.current = restoredHist;
+    setTabs((prev) => applyBackgroundTabSuspension([...prev, restoredTab], tabId));
     setActiveTabId(tabId);
     setNavHistory(restoredHist);
   }, [recentlyClosedTabs]);
@@ -2026,25 +2114,33 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
       const current = getCurrentLocation(navHistoryRef.current);
       const execute = () => {
+        const currentTabId = activeTabIdRef.current;
         if (current.key !== nextLoc.key) {
           captureCurrentScroll();
         }
+        navSeqRef.current += 1;
+        moduleLoaderRegistry.beginNavigation(moduleId);
         setNavHistory((prev) => {
           const nextHist = pushNavLocation(prev, nextLoc);
-          tabHistoriesRef.current.set(activeTabId, nextHist);
+          tabHistoriesRef.current.set(currentTabId, nextHist);
+          navHistoryRef.current = nextHist;
           return nextHist;
         });
         setTabs((prev) =>
-          prev.map((t) =>
-            t.id === activeTabId
-              ? {
-                  ...t,
-                  moduleId,
-                  location: nextLoc,
-                  title: nextLoc.label || MODULE_LABELS[moduleId],
-                  lastActiveAt: Date.now(),
-                }
-              : t
+          applyBackgroundTabSuspension(
+            prev.map((t) =>
+              t.id === currentTabId
+                ? {
+                    ...t,
+                    moduleId,
+                    location: nextLoc,
+                    title: nextLoc.label || MODULE_LABELS[moduleId],
+                    isSuspended: false,
+                    lastActiveAt: Date.now(),
+                  }
+                : t
+            ),
+            currentTabId
           )
         );
         if (current.key !== nextLoc.key) {
@@ -2053,8 +2149,9 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       };
 
+      const guardTabId = activeTabIdRef.current;
       if (!opts?.force && current.key !== nextLoc.key) {
-        const guard = findBlockingGuard(nextLoc, activeTabId);
+        const guard = findBlockingGuard(nextLoc, guardTabId);
         if (guard) {
           setPendingNavConfirm({ guard, proceed: execute });
           return;
@@ -2173,12 +2270,16 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const target = state.entries[state.index - 1];
 
     const execute = () => {
+      const currentTabId = activeTabIdRef.current;
       const fromSearch = current.fromSearch;
       const scrollTop = mainScrollContainerRef.current?.scrollTop ?? 0;
+      navSeqRef.current += 1;
+      if (target) moduleLoaderRegistry.beginNavigation(target.moduleId);
       setNavHistory((prev) => {
         const withScroll = updateCurrentNavLocation(prev, { scrollTop });
         const nextHist = navigateBackState(withScroll);
-        tabHistoriesRef.current.set(activeTabId, nextHist);
+        tabHistoriesRef.current.set(currentTabId, nextHist);
+        navHistoryRef.current = nextHist;
         return nextHist;
       });
       restoreScrollPosition(target?.scrollTop);
@@ -2190,7 +2291,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
-    const guard = findBlockingGuard(target || null, activeTabId);
+    const guard = findBlockingGuard(target || null, activeTabIdRef.current);
     if (guard) {
       setPendingNavConfirm({ guard, proceed: execute });
       return;
@@ -2204,11 +2305,15 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const target = state.entries[state.index + 1];
 
     const execute = () => {
+      const currentTabId = activeTabIdRef.current;
       const scrollTop = mainScrollContainerRef.current?.scrollTop ?? 0;
+      navSeqRef.current += 1;
+      if (target) moduleLoaderRegistry.beginNavigation(target.moduleId);
       setNavHistory((prev) => {
         const withScroll = updateCurrentNavLocation(prev, { scrollTop });
         const nextHist = navigateForwardState(withScroll);
-        tabHistoriesRef.current.set(activeTabId, nextHist);
+        tabHistoriesRef.current.set(currentTabId, nextHist);
+        navHistoryRef.current = nextHist;
         return nextHist;
       });
       restoreScrollPosition(target?.scrollTop);
@@ -2217,7 +2322,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
-    const guard = findBlockingGuard(target || null, activeTabId);
+    const guard = findBlockingGuard(target || null, activeTabIdRef.current);
     if (guard) {
       setPendingNavConfirm({ guard, proceed: execute });
       return;
@@ -2850,11 +2955,29 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
+    const onVisibilityResume = () => {
+      if (cancelled || appLockedRef.current) return;
+      if (document.visibilityState === 'visible' && !sseConnectedRef.current) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        retryDelayMs = 1500;
+        void connect();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityResume);
+    }
     void connect();
 
     return () => {
       cancelled = true;
       sseConnectedRef.current = false;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityResume);
+      }
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (coalesceTimer) clearTimeout(coalesceTimer);
       controller?.abort();
@@ -3333,6 +3456,8 @@ export function useProcurator(): ProcuratorContextValue {
   const ctx = useContext(ProcuratorContext);
   const scopeTabId = useContext(TabScopeContext);
   const baseRegisterUnsavedGuard = ctx?.registerUnsavedGuard;
+  const baseUpdateCurrentLocation = ctx?.updateCurrentLocation;
+  const isInactiveTab = Boolean(scopeTabId && ctx && scopeTabId !== ctx.activeTabId);
 
   const scopedRegisterUnsavedGuard = useCallback(
     (guard: UnsavedChangesGuard) => {
@@ -3344,11 +3469,40 @@ export function useProcurator(): ProcuratorContextValue {
     [baseRegisterUnsavedGuard, scopeTabId]
   );
 
+  // Prevent hidden background tabs from clobbering the active tab's breadcrumbs/title/params
+  const scopedUpdateCurrentLocation = useCallback(
+    (patch: Partial<Omit<NavLocation, 'key' | 'moduleId'>>) => {
+      if (!baseUpdateCurrentLocation) return;
+      if (isInactiveTab) return;
+      baseUpdateCurrentLocation(patch);
+    },
+    [baseUpdateCurrentLocation, isInactiveTab]
+  );
+
+  const scopedTab = useMemo(() => {
+    if (!ctx || !scopeTabId || !isInactiveTab) return null;
+    return ctx.tabs.find((t) => t.id === scopeTabId) || null;
+  }, [ctx, scopeTabId, isInactiveTab]);
+
   const scopedCtx = useMemo(() => {
     if (!ctx) return null;
     if (!scopeTabId) return ctx;
-    return { ...ctx, registerUnsavedGuard: scopedRegisterUnsavedGuard };
-  }, [ctx, scopeTabId, scopedRegisterUnsavedGuard]);
+    if (isInactiveTab && scopedTab) {
+      return {
+        ...ctx,
+        activeModule: scopedTab.moduleId,
+        activeEntityId: scopedTab.location.entityId ?? null,
+        currentLocation: scopedTab.location,
+        updateCurrentLocation: scopedUpdateCurrentLocation,
+        registerUnsavedGuard: scopedRegisterUnsavedGuard,
+      };
+    }
+    return {
+      ...ctx,
+      updateCurrentLocation: scopedUpdateCurrentLocation,
+      registerUnsavedGuard: scopedRegisterUnsavedGuard,
+    };
+  }, [ctx, scopeTabId, isInactiveTab, scopedTab, scopedUpdateCurrentLocation, scopedRegisterUnsavedGuard]);
 
   if (!scopedCtx) throw new Error('useProcurator must be used inside ProcuratorProvider');
   return scopedCtx;

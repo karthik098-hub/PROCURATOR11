@@ -935,7 +935,13 @@ function createMainWindow(port, attemptToken) {
   });
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-    if (!isMainFrame) return;
+    if (!isMainFrame) {
+      // Log non-aborted subresource/chunk load errors for diagnostics without failing startup
+      if (logger && errorCode !== -3) {
+        logger.warn('RENDERER_SUBRESOURCE_LOAD_FAILED', `code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+      }
+      return;
+    }
     if (logger) {
       logger.error('RENDERER_DID_FAIL_LOAD', `code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
     }
@@ -1140,6 +1146,24 @@ function registerAllIpcHandlers() {
     }
     // Reveal mainWindow so the React StartupRecoveryScreen is immediately interactive
     closeSplashAndShowMain(`ipc-startup-failed:${code}`);
+    return true;
+  });
+
+  ipcMain.handle('procurator:log-module-event', (event, payload) => {
+    if (!isTrustedMainWindowIpcEvent(event)) return false;
+    if (logger && payload && typeof payload === 'object') {
+      const kind = typeof payload.kind === 'string' ? payload.kind.slice(0, 64) : 'unknown';
+      const modId = typeof payload.moduleId === 'string' ? payload.moduleId.slice(0, 64) : 'unknown';
+      const attempt = Number.isFinite(Number(payload.attempt)) ? Number(payload.attempt) : 1;
+      const dur = typeof payload.durationMs === 'number' ? ` durationMs=${Math.round(payload.durationMs)}` : '';
+      const errMsg = typeof payload.errorMessage === 'string' ? ` error="${payload.errorMessage.slice(0, 240)}"` : '';
+      const chunk = typeof payload.chunkUrl === 'string' ? ` chunk=${payload.chunkUrl.slice(0, 200)}` : '';
+      if (kind === 'load_failed' || kind === 'load_timeout') {
+        logger.error('MODULE_LOAD_EVENT', `kind=${kind} module=${modId} attempt=${attempt}${dur}${chunk}${errMsg}`);
+      } else {
+        logger.info('MODULE_LOAD_EVENT', `kind=${kind} module=${modId} attempt=${attempt}${dur}`);
+      }
+    }
     return true;
   });
 

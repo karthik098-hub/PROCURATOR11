@@ -143,6 +143,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       return;
     }
     const calc = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (activeSession.status === 'paused') {
         setLiveSec(activeSession.accumulatedSec);
       } else {
@@ -152,7 +153,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     };
     calc();
     const iv = setInterval(calc, 1000);
-    return () => clearInterval(iv);
+    const onVis = () => {
+      if (!document.hidden) calc();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(iv);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [activeSession]);
 
   const unreadNotifs = notifications.filter((n) => !n.read && !n.dismissed).length;

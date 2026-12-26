@@ -67,6 +67,7 @@ function procuratorPdfjsOfflineAssetsPlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
+    base: '/',
     plugins: [
       react(),
       tailwindcss(),
@@ -90,6 +91,20 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          // Consolidate tiny icon files into a single cacheable chunk so switching lazy modules
+          // never triggers dozens of tiny <1KB HTTP/1.1 requests, while keeping every module lazy.
+          manualChunks(id) {
+            if (id.includes('node_modules/lucide-react')) {
+              return 'lucide-icons';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

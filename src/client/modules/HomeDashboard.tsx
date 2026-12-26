@@ -75,7 +75,7 @@ import type {
   TaskSeriesSummary,
 } from '../../shared/types';
 import { api } from '../api';
-import { useProcurator } from '../context/ProcuratorContext';
+import { useIsTabActive, useProcurator } from '../context/ProcuratorContext';
 import { fetchRecentOpenedDocuments } from '../services/authenticatedFiles';
 
 const LazyAuthenticatedFileViewerModal = lazy(() =>
@@ -101,6 +101,9 @@ const DAY_LETTERS_MON = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 const DAY_LETTERS_SUN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 export const HomeDashboard: React.FC = () => {
+  const isTabActive = useIsTabActive();
+  const pendingDashboardRefreshRef = useRef(false);
+  const hasLoadedDashboardOnceRef = useRef(false);
   const {
     navigate,
     preferences,
@@ -318,9 +321,24 @@ export const HomeDashboard: React.FC = () => {
   }, [showArchivedHabits]);
 
   useEffect(() => {
-    loadDashboardData();
+    if (!isTabActive && hasLoadedDashboardOnceRef.current) {
+      // Defer background reloads while Home tab is hidden so other modules don't compete for HTTP/1.1 slots
+      pendingDashboardRefreshRef.current = true;
+      return;
+    }
+    hasLoadedDashboardOnceRef.current = true;
+    pendingDashboardRefreshRef.current = false;
+    void loadDashboardData();
     void refreshSessionQuickAccess();
-  }, [loadDashboardData, refreshSessionQuickAccess, dataRevision, activeGuiSessionId]);
+  }, [isTabActive, loadDashboardData, refreshSessionQuickAccess, dataRevision, activeGuiSessionId]);
+
+  useEffect(() => {
+    if (isTabActive && pendingDashboardRefreshRef.current) {
+      pendingDashboardRefreshRef.current = false;
+      void loadDashboardData();
+      void refreshSessionQuickAccess();
+    }
+  }, [isTabActive, loadDashboardData, refreshSessionQuickAccess]);
 
   useEffect(() => {
     if (!habitMenuState) return;
@@ -343,6 +361,7 @@ export const HomeDashboard: React.FC = () => {
       return;
     }
     const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (activeSession.status === 'paused') {
         setLiveSec(activeSession.accumulatedSec);
       } else {
@@ -351,9 +370,17 @@ export const HomeDashboard: React.FC = () => {
       }
     };
     tick();
+    if (!isTabActive) return;
     const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [activeSession]);
+    const onVis = () => {
+      if (!document.hidden) tick();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [activeSession, isTabActive]);
 
   // Widget-level 4-level theme override style resolver (supports live preview + committed overrides)
   const widgetStyle = (widgetId: string): React.CSSProperties => {

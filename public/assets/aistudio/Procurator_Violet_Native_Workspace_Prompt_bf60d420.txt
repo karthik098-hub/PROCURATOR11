@@ -1,0 +1,195 @@
+PROCURATOR — NATIVE VIOLET INTEGRATION + ADVANCED WORKSPACE TABS
+Repository: karthik098-hub/PROCURATOR11
+Implement in the existing Electron / React / SQLite application. Do not
+redesign the whole product, lose user records, or recreate a proprietary
+interface. Use familiar browser/file-manager tab interactions, while keeping
+Procurator's own theme and visual language.
+
+OBJECTIVE
+Make Procurator a dependable system-level productivity capability that Violet
+can call naturally, without naming the app, while preserving rigorous
+authorization. Make Procurator's GUI usable as a multi-workspace desktop app.
+Keep the model local, compatible with LM Studio Qwen3.5-2B at 4096 context, and
+the existing Python Violet independent of the GUI. Optimize for a 16 GB laptop
+with integrated graphics; prefer deterministic business logic to AI guesses.
+
+OBSERVED CURRENT STATE (verified repository files and user test)
+- create_task in src/server/mcpTools/planningTools.ts already accepts
+  targetDurationMin (integer 1–1440, optional), dueTime, dueDate, priority,
+  title, category and idempotencyKey. User asked for two hours; the client
+  omitted targetDurationMin and invented dueTime 00:00, but created the task.
+- src/server/mcpTools/violetAssistantTools.ts already implements compact
+  discovery/category/schema tools and assistant-specific operations. Extend
+  these rather than introduce an unbounded general-purpose executor.
+- src/server/mcpRoutes.ts and mcpAuthService.ts reject locked MCP requests;
+  lock revokes sessions. Electron main.cjs stops backend on window-all-closed.
+- src/client/components/TabNavigationBar.tsx already has tab strip and context
+  menu; src/client/context/ProcuratorContext.tsx owns tab state and histories;
+  src/shared/tabTypes.ts defines TabItem, suspension and close preferences.
+  src/App.tsx mounts every tab and display:none hides inactive ones; those
+  components can remain active. Existing reopenClosedTab appends a tab then
+  switchTab searches an older tabs closure, potentially failing to activate it.
+  Verify current code before touching it. Do not duplicate existing features.
+
+PHASE 1 — STABLE BACKGROUND RUNTIME
+1. Move backend lifetime control into Electron main process, independent of
+   renderer navigation and visible windows. Keep existing packaged backend,
+   one server, one authoritative DB path, existing migrations. Never create a
+   second DB writer or copy the DB per tab.
+2. Make a real opt-in system tray setting, close-to-tray; explicit Exit truly
+   shuts server down. Tray menu: Open, Lock, MCP status, Quit. Add startup with
+   Windows sign-in and start hidden when enabled. Reuse existing
+   WindowClosePreference / TabOperatingMode rather than parallel fake settings.
+   Persist via main-process validated preferences and bridge. Only one instance.
+3. Ensure close window, minimize, inactivity-lock, navigation to other modules
+   and reopening do not stop the backend. Distinguish GUI locked from service
+   health. No network exposure: bind to 127.0.0.1 (existing loopback config).
+   Do not require a terminal window. Device sleep/shutdown is not availability.
+4. Use readiness, timeouts, retry/backoff, graceful shutdown, diagnostics and
+   port ownership checking. Do not kill unrelated processes or log secrets.
+
+PHASE 2 — TRUSTED VIOLET CLIENT AND APPROVAL POLICY
+5. Persistent explicit per-client controls in the existing MCP settings UI:
+   "Allow access while app is locked", "Auto-approve ordinary operations".
+   Both default OFF for existing and new clients, admin must unlock and enable
+   for the specific authenticated client. Never trust the name "Violet" alone.
+   Reuse Windows Credential Manager token and existing scoped bearer auth.
+6. Refactor all MCP lock gates consistently (HTTP transport initialization,
+   session creation, listing/schema discovery, runtime action authorization,
+   tool execution). Authenticate first, verify active/revoked client, scopes,
+   module permissions, loopback, limits; only then allow locked exception.
+   UI/admin endpoints stay locked. Untrusted clients still rejected.
+   When lock occurs, revoke stale sessions; opted-in clients can reconnect.
+   Revalidate trust and authorization on each call. Revocation immediate.
+7. Non-destructive explicit operations allowed without repetitive approval:
+   ordinary reads, new note/task/project/reminder, normal updates, append,
+   start/pause/resume/finish activities, completion, search. Preserve server
+   classifications and audit log. Destructive delete/purge/bulk delete and
+   destructive overwrites still need separate exact-operation confirmation.
+   Keep safeguards for security changes and other high-risk operations.
+   Destructive approvals bound to client, exact IDs and arguments, expiry,
+   one-use. Locked pending requests may wait until user unlocks and approves;
+   no tool may approve itself. Never claim a pending action was executed.
+8. Keep Safe Notes Vault, vault attachment contents, PINs, keys, auth secrets
+   permanently inaccessible. Do not weaken existing finance opt-in or scopes.
+   No arbitrary SQL, shell commands, universal filesystem access or token
+   exposure. Validate inputs server-side; use transactions and authorized APIs.
+
+PHASE 3 — NATIVE PRODUCTIVITY CAPABILITY FOR VIOLET
+9. Build on the existing compact tool discovery, canonical schemas and
+   assistant tools. Introduce an intent-to-capability workflow: classify the
+   user's latest request; select the smallest relevant tool family; resolve
+   names using scoped read operations; validate fields; check permissions;
+   execute only explicitly requested operations; return verified result.
+   Supply a bounded shortlist (e.g. 3–5 tools) and compact results rather than
+   all 205 tool descriptions to 2B model. Avoid a second inference unnecessarily.
+   Cache only permission-filtered tool metadata, invalidate on schema or
+   permission change. Server remains source of truth.
+10. Provide canonical action metadata: operation/category, concise description,
+    JSON schema, read-only/destructive/approval classification, input
+    examples, units, optional vs required fields and defaults. Expose via
+    existing discover_tools and get_tool_schema. Add explicit aliases for
+    common concepts (task, note, session, timer, revision, Bloc chart).
+    Intent resolver can normalize user language but never invent IDs or dates.
+    Use structured result envelopes with status completed/pending/rejected/
+    ambiguous, affected IDs, summary, actual persisted values, optional
+    UI navigation destination. Preserve backward-compatible MCP tool outputs
+    or version new envelope; never break existing Violet V0.6/V0.7 clients.
+11. For natural-language actions use deterministic parsing for simple explicit
+    cases and schema-guided model fallback only for complex instructions.
+    Example: "Create a high-priority task to study DSP for two hours" ->
+    create_task {title:"Study DSP", priority:"high", targetDurationMin:120}.
+    No unrequested dueDate/dueTime, recurrence or subject links. Do not turn a
+    duration into a time-of-day. If meaning genuinely ambiguous, ask one useful
+    clarification before writing. Explicit dates use local timezone. Resolve
+    entity IDs uniquely through authorized lookups; multiple matches ask which.
+    Example: "Finish my current activity" -> get_current_activity, verify
+    session ID, finish activity, return real elapsed time. Prevent race by
+    adding backward-compatible expectedSessionId optional field and transaction.
+12. Implement idempotency for supported create/update operations using
+    per-client operation IDs, stored transactionally. Client emits same key
+    only when retrying same action; never blindly replay uncertain writes.
+    Return actual persisted fields rather than LLM-created success text.
+    Add audit context for requests, no secrets, bounded sensitive output.
+13. Add optional in-app Violet panel / tab that connects to the existing
+    Violet assistant runtime through a separately authenticated loopback
+    interface if available. This is a new integration, not an existing Python
+    HTTP service; coordinate the endpoint contract before enabling it.
+    Can show availability, conversation input, action status and Open record.
+    It must not launch a second model or duplicate personal memory. If runtime
+    unavailable, show actionable connection state; no fake chat or results.
+    External Python usage still works while GUI closed. Keep optional panel
+    unloaded when not in use. Model can be disabled without breaking Procurator.
+14. Expose authorized entity routes to UI through a validated navigation
+    intent. Only preexisting module IDs, allowed entity types and parameters.
+    Create new records in backend regardless of UI; if user explicitly wants
+    "open/show in new tab", emit navigation link, but never force a new window
+    or unlock without authorization. Do not expose sensitive locked previews.
+
+PHASE 4 — ADVANCED MULTI-TAB WORKSPACE
+15. Replace basic strip behaviors with a polished ORIGINAL Procurator tab
+    system inspired by general Chrome and File Explorer interactions:
+    - Compact tabs: module icon, meaningful entity title, active highlight,
+      hover close icon, clear unsaved-change dot. Pinned icon-only tabs.
+    - Plus opens searchable New Tab workspace launcher with recent modules
+      and shortcuts; Ctrl+T opens new tab. Open same module/entity more than once.
+    - Ctrl+click/middle click internal link opens in background tab; context
+      menu Open in new tab, Open in foreground/background, duplicate, rename,
+      pin/unpin, close, close others/right, reopen closed tab. Drag reorder
+      by stable IDs, middle-click close. Pinned tabs protected from bulk close.
+    - Ctrl+W close, Ctrl+Shift+T restore, Ctrl+Tab / Ctrl+Shift+Tab switch,
+      Ctrl+1–8 select and Ctrl+9 last; maintain accessibility and don't steal
+      shortcuts while text editor is handling conflicting shortcuts.
+    - Tab overflow scroll or search across tabs; keyboard accessible and
+      focus indicators. Drag auto-scroll, predictable target placement.
+    - Color-coded named tab groups; collapse/expand, move tabs to group,
+      reopen group, remember group order. Keep current theme and visual
+      identity rather than an exact copy of Chrome or Explorer.
+    - Optional split view (two tabs side-by-side, resizable divider,
+      focus, close split), and optional new window / move tab to new window
+      only after main process and shared single DB runtime is verified.
+      If unsupported in current iteration, state clearly, no dead controls.
+16. One authoritative tab store/reducer (atomic open/close/reopen/select),
+    stable IDs, per-tab navigation back/forward, location, breadcrumbs,
+    filters, scroll, entity context, unsaved local editor drafts. Module view
+    must bind to THAT tab, not active tab in shared context. Fix stale closure
+    reopen bug and preserve history on close/reopen, pinned protections.
+17. Add session recovery with versioned serialization: persist non-sensitive
+    open tab locations, group metadata, active tab, pin state, history,
+    layout. Validate on read and skip deleted records. Restore after
+    restart/lock without revealing content before unlock. Do not persist
+    Vault state, plaintext confidential drafts or secret URLs. Use existing
+    preferences and validated storage, not arbitrary browser localStorage
+    for sensitive workspace data.
+18. Memory optimization: active tab mounted, optional warm cache for recently
+    visited tabs. Inactive clean tabs suspended by bounded inactivity/LRU
+    policy, saving location and safe UI state, unmounting heavy views, stopping
+    duplicate subscriptions/polling. On revisit reload latest server state.
+    Never suspend dirty editors without safe persistence. Unsaved close
+    protection is data-loss confirmation, not permission for ordinary writes.
+    Global activity timers, reminders and backend service run independently
+    of tab mounting. Tab closure does not stop current activity.
+    Test 20+ tabs on 16GB laptop; measure actual RAM, CPU and switch latency
+    before and after. No invented benchmarks or artificial limits.
+
+PHASE 5 — VALIDATION AND RELEASE
+- Preserve current user SQLite data, storage path, migration history, themes,
+  project modules, original UI identity, existing 205-ish MCP tools. Actual
+  count may differ by client permissions. No schema reset and no placeholder
+  UI. Use current repo scripts, inspect AGENTS.md and tests.
+- Unit tests: parse two hours -> 120, 30 minutes ->30, no default midnight,
+  idempotency replay, input ambiguity, denied/expired token, locked trusted
+  authorized vs untrusted, Vault isolation, destructive approval, scoped
+  entity resolution, session finish race; existing backward-compatible clients.
+- UI tests: tab open/switch/reorder/pin/group, close/reopen with full history,
+  dirty editor protection, close right/others pinned safety, overflow,
+  independent filters, restoration after crash/restart, suspension and resume.
+- Windows integration: close to tray, navigate Notes, lock, query MCP,
+  create task, start/finish, approve delete only after unlocking, reopen,
+  quit, login startup. Verify same DB and exactly one listener on 3000.
+  Confirm Violet can access without displaying Procurator. Test LM Studio
+  endpoint and 4096 tokens. Check Windows package production backend paths.
+- Run available typecheck, lint, unit/integration tests and Windows EXE CI
+  with actual logs. Fix root causes. Work in small reviewable commits; do not
+  merge failing builds. Report changed files, implementation vs deferred
+  work, exact test results and build artifact URL, no invented claims.

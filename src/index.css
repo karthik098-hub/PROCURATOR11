@@ -100,6 +100,8 @@
   --pr-status-yet-to-start: var(--pr-status-yet);
   --pr-status-in-progress: var(--pr-status-progress);
   --pr-status-on-hold: var(--pr-status-hold);
+  --pr-subtle-bg: var(--pr-nav-bg);
+  --pr-hover-bg: var(--pr-button-hover);
 }
 
 * {

@@ -284,6 +284,8 @@ class ModuleErrorBoundary extends React.Component<ModuleErrorBoundaryProps, Modu
 const ActiveModuleView: React.FC = () => {
   const {
     activeModule,
+    tabs,
+    activeTabId,
     navigate,
     loaded,
     appLocked,
@@ -451,8 +453,6 @@ const ActiveModuleView: React.FC = () => {
   // - Running in Web browser mode (no native Electron splash) until dismissed
   // - OR running in Desktop mode with custom/default video enabled (single coordinated handoff)
   const showReactSplash = !startupDismissed && (!isDesktop || shouldPlayDesktopVideo);
-  const { tabs, activeTabId } = useProcurator();
-
   return (
     <>
       {showReactSplash && (
@@ -483,7 +483,7 @@ const ActiveModuleView: React.FC = () => {
                 }}
               >
                 <ModuleErrorBoundary
-                  moduleId={tab.moduleId}
+                  moduleId={tab.id === activeTabId ? activeModule : tab.moduleId}
                   onGoSafeHome={() => {
                     markSkipRestoreLastViewOnce();
                     navigate('home', { label: 'Home' });
@@ -496,7 +496,7 @@ const ActiveModuleView: React.FC = () => {
                       </div>
                     }
                   >
-                    {renderModuleForModuleId(tab.moduleId)}
+                    {renderModuleForModuleId(tab.id === activeTabId ? activeModule : tab.moduleId)}
                   </Suspense>
                 </ModuleErrorBoundary>
               </div>

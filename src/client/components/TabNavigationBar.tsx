@@ -109,7 +109,7 @@ export const TabNavigationBar: React.FC = () => {
   return (
     <div
       className="flex items-center h-10 px-2 shrink-0 border-b select-none relative z-30"
-      style={{ backgroundColor: 'var(--pr-subtle-bg, #1a1b1e)', borderColor: 'var(--pr-border)' }}
+      style={{ backgroundColor: 'var(--pr-nav-bg)', borderColor: 'var(--pr-border)' }}
     >
       {/* Scrollable Tab Strip */}
       <div
@@ -169,7 +169,7 @@ export const TabNavigationBar: React.FC = () => {
                     e.stopPropagation();
                     closeTab(tab.id);
                   }}
-                  className="w-4 h-4 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--pr-hover-bg)] transition-opacity shrink-0"
+                  className="w-4 h-4 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--pr-button-hover)] transition-opacity shrink-0"
                   style={{ color: 'var(--pr-text-secondary)' }}
                   aria-label="Close tab"
                 >
@@ -377,12 +377,12 @@ export const TabNavigationBar: React.FC = () => {
                     setTabSearchOpen(false);
                   }}
                   className={`w-full text-left px-3 py-2 rounded-xl text-xs flex items-center justify-between transition-colors cursor-pointer ${
-                    tab.id === activeTabId ? 'bg-[var(--pr-accent)]/15 font-semibold' : 'hover:bg-[var(--pr-button-hover)]'
+                    tab.id === activeTabId ? 'bg-[var(--pr-accent-subtle-bg)] font-semibold' : 'hover:bg-[var(--pr-button-hover)]'
                   }`}
                   style={{ color: 'var(--pr-text-primary)' }}
                 >
                   <span className="truncate">{tab.title}</span>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--pr-subtle-bg)]" style={{ color: 'var(--pr-text-secondary)' }}>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--pr-panel-alt-bg)]" style={{ color: 'var(--pr-text-secondary)' }}>
                     {MODULE_LABELS[tab.moduleId] || tab.moduleId}
                   </span>
                 </button>

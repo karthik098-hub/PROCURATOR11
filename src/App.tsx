@@ -408,8 +408,8 @@ const ActiveModuleView: React.FC = () => {
     );
   }
 
-  const renderModule = () => {
-    switch (activeModule) {
+  const renderModuleForModuleId = (modId: string) => {
+    switch (modId) {
       case 'home':
         return <HomeDashboard />;
       case 'planner':
@@ -451,6 +451,7 @@ const ActiveModuleView: React.FC = () => {
   // - Running in Web browser mode (no native Electron splash) until dismissed
   // - OR running in Desktop mode with custom/default video enabled (single coordinated handoff)
   const showReactSplash = !startupDismissed && (!isDesktop || shouldPlayDesktopVideo);
+  const { tabs, activeTabId } = useProcurator();
 
   return (
     <>
@@ -470,23 +471,36 @@ const ActiveModuleView: React.FC = () => {
           <AppLockScreen />
         ) : (
           <AppShell>
-            <ModuleErrorBoundary
-              moduleId={activeModule}
-              onGoSafeHome={() => {
-                markSkipRestoreLastViewOnce();
-                navigate('home', { label: 'Home' });
-              }}
-            >
-              <Suspense
-                fallback={
-                  <div className="flex items-center justify-center h-40 text-xs" style={{ color: 'var(--pr-text-muted)' }}>
-                    Loading module...
-                  </div>
-                }
+            {tabs.map((tab) => (
+              <div
+                key={tab.id}
+                style={{
+                  display: tab.id === activeTabId ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  flex: 1,
+                  height: '100%',
+                  overflow: 'hidden',
+                }}
               >
-                {renderModule()}
-              </Suspense>
-            </ModuleErrorBoundary>
+                <ModuleErrorBoundary
+                  moduleId={tab.moduleId}
+                  onGoSafeHome={() => {
+                    markSkipRestoreLastViewOnce();
+                    navigate('home', { label: 'Home' });
+                  }}
+                >
+                  <Suspense
+                    fallback={
+                      <div className="flex items-center justify-center h-40 text-xs" style={{ color: 'var(--pr-text-muted)' }}>
+                        Loading module...
+                      </div>
+                    }
+                  >
+                    {renderModuleForModuleId(tab.moduleId)}
+                  </Suspense>
+                </ModuleErrorBoundary>
+              </div>
+            ))}
             <Suspense fallback={null}>
               <GlobalOverlays />
             </Suspense>

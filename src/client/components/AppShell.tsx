@@ -30,6 +30,7 @@ import { NavigationToolbar } from './NavigationToolbar';
 import { ProcuratorLogo } from './ProcuratorLogo';
 import { DragTransferTray } from './DragTransferTray';
 import { BlocIcon } from './bloc/BlocIcon';
+import { TabNavigationBar } from './TabNavigationBar';
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -476,6 +477,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </button>
         </div>
       </header>
+
+      {/* Multi-Tab Navigation Bar */}
+      <TabNavigationBar />
 
       {/* Complete Horizontal Global Navigation Bar (All 14 primary modules in canonical order) */}
       <nav

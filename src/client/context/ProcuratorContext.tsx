@@ -25,6 +25,7 @@ import {
   updateCurrentNavLocation,
 } from '../../shared/navigationEngine';
 import type { LockScreenAppearance, SecurityStatus } from '../../shared/securityTypes';
+import type { TabItem, TabOperatingMode, WindowClosePreference } from '../../shared/tabTypes';
 import {
   consumeSkipRestoreLastViewOnce,
   executeWithStartupRetry,
@@ -367,6 +368,24 @@ interface ProcuratorContextValue {
   unlockVault: (pin: string, passphrase?: string) => Promise<void>;
   lockVault: () => Promise<void>;
   registerBeforeLockHook: (fn: () => Promise<void> | void) => () => void;
+  tabs: TabItem[];
+  activeTabId: string;
+  recentlyClosedTabs: TabItem[];
+  openNewTab: (moduleId?: ModuleId, opts?: NavigateOptions & { title?: string; pin?: boolean }) => string;
+  closeTab: (tabId: string) => void;
+  switchTab: (tabId: string) => void;
+  reorderTabs: (fromIndex: number, toIndex: number) => void;
+  pinTab: (tabId: string) => void;
+  unpinTab: (tabId: string) => void;
+  duplicateTab: (tabId: string) => void;
+  renameTab: (tabId: string, title: string) => void;
+  reopenClosedTab: () => void;
+  closeOtherTabs: (tabId: string) => void;
+  closeTabsToRight: (tabId: string) => void;
+  operatingMode: TabOperatingMode;
+  setOperatingMode: (mode: TabOperatingMode) => void;
+  windowClosePreference: WindowClosePreference;
+  setWindowClosePreference: (pref: WindowClosePreference) => void;
 }
 
 const ProcuratorContext = createContext<ProcuratorContextValue | null>(null);
@@ -437,6 +456,24 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [navHistory, setNavHistory] = useState<NavHistoryState>(() => createInitialNavState());
   const navHistoryRef = useRef<NavHistoryState>(navHistory);
   navHistoryRef.current = navHistory;
+
+  const [tabs, setTabs] = useState<TabItem[]>(() => [
+    {
+      id: 'tab-1',
+      title: 'Home',
+      moduleId: 'home',
+      location: createLocation('home', { label: 'Home' }),
+      isPinned: true,
+      isSuspended: false,
+      lastActiveAt: Date.now(),
+    },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>('tab-1');
+  const [recentlyClosedTabs, setRecentlyClosedTabs] = useState<TabItem[]>([]);
+  const tabHistoriesRef = useRef<Map<string, NavHistoryState>>(new Map([['tab-1', createInitialNavState()]]));
+
+  const [operatingMode, setOperatingMode] = useState<TabOperatingMode>('active-desktop');
+  const [windowClosePreference, setWindowClosePreference] = useState<WindowClosePreference>('minimize-to-tray');
 
   const [preferences, setPreferences] = useState<AppPreferences>(DEFAULT_PREFERENCES);
   const [appZoom, setAppZoomState] = useState<number>(() => {
@@ -1651,8 +1688,145 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const updateCurrentLocation = useCallback((patch: Partial<Omit<NavLocation, 'key' | 'moduleId'>>) => {
-    setNavHistory((prev) => updateCurrentNavLocation(prev, patch));
+    setNavHistory((prev) => {
+      const nextHist = updateCurrentNavLocation(prev, patch);
+      tabHistoriesRef.current.set(activeTabId, nextHist);
+      return nextHist;
+    });
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTabId
+          ? {
+              ...t,
+              location: getCurrentLocation(navHistoryRef.current),
+              title: patch.label || t.title,
+            }
+          : t
+      )
+    );
+  }, [activeTabId]);
+
+  const openNewTab = useCallback((moduleId: ModuleId = 'home', opts?: NavigateOptions & { title?: string; pin?: boolean }) => {
+    const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const loc = createLocation(moduleId, {
+      entityId: opts?.entityId ?? null,
+      label: opts?.label || MODULE_LABELS[moduleId],
+      params: opts?.params,
+      filterState: opts?.filterState,
+    });
+    const title = opts?.title || loc.label || MODULE_LABELS[moduleId];
+    const newTab: TabItem = {
+      id: tabId,
+      title,
+      moduleId,
+      location: loc,
+      isPinned: Boolean(opts?.pin),
+      isSuspended: false,
+      lastActiveAt: Date.now(),
+    };
+    const initialHist = createInitialNavState(loc);
+    tabHistoriesRef.current.set(tabId, initialHist);
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(tabId);
+    setNavHistory(initialHist);
+    return tabId;
   }, []);
+
+  const switchTab = useCallback((tabId: string) => {
+    if (tabId === activeTabId) return;
+    tabHistoriesRef.current.set(activeTabId, navHistoryRef.current);
+    const targetTab = tabs.find((t) => t.id === tabId);
+    if (!targetTab) return;
+    setActiveTabId(tabId);
+    const hist = tabHistoriesRef.current.get(tabId) || createInitialNavState(targetTab.location);
+    tabHistoriesRef.current.set(tabId, hist);
+    setNavHistory(hist);
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, isSuspended: false, lastActiveAt: Date.now() } : t)));
+  }, [activeTabId, tabs]);
+
+  const closeTab = useCallback((tabId: string) => {
+    if (tabs.length <= 1) return;
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const closingTab = tabs[idx];
+    const newTabs = tabs.filter((t) => t.id !== tabId);
+    setTabs(newTabs);
+    setRecentlyClosedTabs((prev) => [closingTab, ...prev].slice(0, 20));
+    tabHistoriesRef.current.delete(tabId);
+
+    if (tabId === activeTabId) {
+      const nextTab = newTabs[Math.max(0, idx - 1)];
+      if (nextTab) {
+        setActiveTabId(nextTab.id);
+        const hist = tabHistoriesRef.current.get(nextTab.id) || createInitialNavState(nextTab.location);
+        setNavHistory(hist);
+      }
+    }
+  }, [tabs, activeTabId]);
+
+  const reorderTabs = useCallback((fromIndex: number, toIndex: number) => {
+    setTabs((prev) => {
+      const copy = [...prev];
+      const [removed] = copy.splice(fromIndex, 1);
+      copy.splice(toIndex, 0, removed);
+      return copy;
+    });
+  }, []);
+
+  const pinTab = useCallback((tabId: string) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, isPinned: true } : t)));
+  }, []);
+
+  const unpinTab = useCallback((tabId: string) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, isPinned: false } : t)));
+  }, []);
+
+  const duplicateTab = useCallback((tabId: string) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    openNewTab(tab.moduleId, { entityId: tab.location.entityId, label: tab.title, params: tab.location.params, title: `${tab.title} (Copy)` });
+  }, [tabs, openNewTab]);
+
+  const renameTab = useCallback((tabId: string, title: string) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, title } : t)));
+  }, []);
+
+  const reopenClosedTab = useCallback(() => {
+    if (recentlyClosedTabs.length === 0) return;
+    const [lastClosed, ...rest] = recentlyClosedTabs;
+    setRecentlyClosedTabs(rest);
+    const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const restoredTab: TabItem = {
+      ...lastClosed,
+      id: tabId,
+      lastActiveAt: Date.now(),
+    };
+    tabHistoriesRef.current.set(tabId, tabHistoriesRef.current.get(lastClosed.id) || createInitialNavState(lastClosed.location));
+    setTabs((prev) => [...prev, restoredTab]);
+    switchTab(tabId);
+  }, [recentlyClosedTabs, switchTab]);
+
+  const closeOtherTabs = useCallback((tabId: string) => {
+    setTabs((prev) => prev.filter((t) => t.id === tabId || t.isPinned));
+    if (activeTabId !== tabId) {
+      switchTab(tabId);
+    }
+  }, [activeTabId, switchTab]);
+
+  const closeTabsToRight = useCallback((tabId: string) => {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const kept = tabs.slice(0, idx + 1);
+    const removed = tabs.slice(idx + 1);
+    setTabs(kept);
+    setRecentlyClosedTabs((prev) => [...removed.reverse(), ...prev].slice(0, 20));
+    for (const r of removed) {
+      tabHistoriesRef.current.delete(r.id);
+    }
+    if (!kept.some((t) => t.id === activeTabId)) {
+      switchTab(tabId);
+    }
+  }, [tabs, activeTabId, switchTab]);
 
   const navigate = useCallback(
     (moduleId: ModuleId, opts?: NavigateOptions) => {
@@ -1672,7 +1846,24 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         if (current.key !== nextLoc.key) {
           captureCurrentScroll();
         }
-        setNavHistory((prev) => pushNavLocation(prev, nextLoc));
+        setNavHistory((prev) => {
+          const nextHist = pushNavLocation(prev, nextLoc);
+          tabHistoriesRef.current.set(activeTabId, nextHist);
+          return nextHist;
+        });
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === activeTabId
+              ? {
+                  ...t,
+                  moduleId,
+                  location: nextLoc,
+                  title: nextLoc.label || MODULE_LABELS[moduleId],
+                  lastActiveAt: Date.now(),
+                }
+              : t
+          )
+        );
         if (current.key !== nextLoc.key) {
           restoreScrollPosition(0);
           trackVisit(nextLoc, opts?.skipTrack);
@@ -2400,6 +2591,45 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         }
       }
 
+      // Tab Management Shortcuts
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === 't' && !e.shiftKey) {
+          e.preventDefault();
+          openNewTab('home');
+          return;
+        }
+        if (e.key.toLowerCase() === 't' && e.shiftKey) {
+          e.preventDefault();
+          reopenClosedTab();
+          return;
+        }
+        if (e.key.toLowerCase() === 'w') {
+          e.preventDefault();
+          closeTab(activeTabId);
+          return;
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          const currIdx = tabs.findIndex((t) => t.id === activeTabId);
+          if (e.shiftKey) {
+            const prevIdx = (currIdx - 1 + tabs.length) % tabs.length;
+            switchTab(tabs[prevIdx].id);
+          } else {
+            const nextIdx = (currIdx + 1) % tabs.length;
+            switchTab(tabs[nextIdx].id);
+          }
+          return;
+        }
+        if (/^[1-9]$/.test(e.key)) {
+          const digit = parseInt(e.key, 10) - 1;
+          if (tabs[digit]) {
+            e.preventDefault();
+            switchTab(tabs[digit].id);
+            return;
+          }
+        }
+      }
+
       // Explorer Navigation shortcuts: Alt+Left (Back), Alt+Right (Forward), Alt+Up (Up)
       if (!hasGlobalModalOpen && !typing) {
         if (matchesShortcut(e, 'nav.back', preferences)) {
@@ -2598,6 +2828,24 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         unlockVault,
         lockVault,
         registerBeforeLockHook,
+        tabs,
+        activeTabId,
+        recentlyClosedTabs,
+        openNewTab,
+        closeTab,
+        switchTab,
+        reorderTabs,
+        pinTab,
+        unpinTab,
+        duplicateTab,
+        renameTab,
+        reopenClosedTab,
+        closeOtherTabs,
+        closeTabsToRight,
+        operatingMode,
+        setOperatingMode,
+        windowClosePreference,
+        setWindowClosePreference,
       }}
     >
       {children}

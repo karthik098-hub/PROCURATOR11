@@ -3977,6 +3977,29 @@ export class ProcuratorDatabase {
         throw err;
       }
     }
+
+    if (!applied.has(28)) {
+      if (applied.size > 0) {
+        this.createPreMigrationBackup(28);
+      }
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        const addCol28 = (table: string, col: string, colType: string) => {
+          const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+          if (!cols.some((c) => c.name === col)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${colType};`);
+          }
+        };
+        addCol28('mcp_clients', 'allow_while_locked', 'INTEGER NOT NULL DEFAULT 0');
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(28, '028_mcp_locked_trusted_access', nowIso());
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
   }
 
   private seedActivityCategoriesDefaultsOnce(): void {

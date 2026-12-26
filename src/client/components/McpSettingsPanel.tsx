@@ -53,6 +53,7 @@ import {
 } from '../../shared/mcpTypes';
 import { api, downloadAuthorizedFile } from '../api';
 import { useProcurator } from '../context/ProcuratorContext';
+import { DesktopBackgroundSettingsCard } from './DesktopBackgroundSettingsCard';
 
 type McpTabId = 'server' | 'clients' | 'tools' | 'approvals' | 'sessions' | 'audit';
 
@@ -208,12 +209,14 @@ export const McpSettingsPanel: React.FC = () => {
   const [newClientType, setNewClientType] = useState<McpClientType>('claude_desktop');
   const [newClientPreset, setNewClientPreset] = useState<McpPermissionPreset>('read_only');
   const [newClientFinanceOptIn, setNewClientFinanceOptIn] = useState(false);
+  const [newClientAllowWhileLocked, setNewClientAllowWhileLocked] = useState(false);
 
   // Client editor draft
   const [clientNameDraft, setClientNameDraft] = useState('');
   const [clientTypeDraft, setClientTypeDraft] = useState<McpClientType>('custom');
   const [clientPresetDraft, setClientPresetDraft] = useState<McpPermissionPreset>('read_only');
   const [clientFinanceOptInDraft, setClientFinanceOptInDraft] = useState(false);
+  const [clientAllowWhileLockedDraft, setClientAllowWhileLockedDraft] = useState(false);
   const [clientPermsDraft, setClientPermsDraft] = useState<McpModulePermissions | null>(null);
   const [clientScopesDraft, setClientScopesDraft] = useState<McpClientScopes>({});
   const [snippets, setSnippets] = useState<ClientSnippetsPayload | null>(null);
@@ -355,6 +358,7 @@ export const McpSettingsPanel: React.FC = () => {
     setClientTypeDraft(selectedClient.clientType);
     setClientPresetDraft(selectedClient.preset);
     setClientFinanceOptInDraft(selectedClient.financialOptIn);
+    setClientAllowWhileLockedDraft(Boolean(selectedClient.allowWhileLocked));
     setClientPermsDraft(JSON.parse(JSON.stringify(selectedClient.permissions)) as McpModulePermissions);
     setClientScopesDraft(JSON.parse(JSON.stringify(selectedClient.scopes || {})) as McpClientScopes);
     if (selectedClient.clientType === 'violet') {
@@ -474,6 +478,7 @@ export const McpSettingsPanel: React.FC = () => {
         clientType: newClientType,
         preset: newClientPreset,
         financialOptIn: newClientFinanceOptIn,
+        allowWhileLocked: newClientAllowWhileLocked,
       });
       setRevealedSecret({
         clientName: res.client.name,
@@ -483,6 +488,7 @@ export const McpSettingsPanel: React.FC = () => {
       setCreateOpen(false);
       setNewClientName('');
       setNewClientFinanceOptIn(false);
+      setNewClientAllowWhileLocked(false);
       setSelectedClientId(res.client.id);
       await loadAllMcpData();
       await refreshMcpRevision();
@@ -506,6 +512,7 @@ export const McpSettingsPanel: React.FC = () => {
         permissions: normalized,
         scopes: clientScopesDraft,
         financialOptIn: clientFinanceOptInDraft,
+        allowWhileLocked: clientAllowWhileLockedDraft,
       });
       await loadAllMcpData();
       await refreshMcpRevision();
@@ -670,8 +677,9 @@ export const McpSettingsPanel: React.FC = () => {
       };
     }
     if (state === 'locked') {
+      const trustedCount = status?.trustedLockedClientsCount || 0;
       return {
-        label: 'Blocked (App Locked)',
+        label: trustedCount > 0 ? `Locked (${trustedCount} trusted active)` : 'Blocked (App Locked)',
         color: 'var(--pr-warning)',
         icon: Lock,
       };
@@ -844,6 +852,14 @@ export const McpSettingsPanel: React.FC = () => {
                   <span className="font-mono-tabular">{status?.activeClientsCount ?? 0} active clients</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">{status?.activeSessionsCount ?? 0} live sessions</span>
+                  {(status?.trustedLockedClientsCount ?? 0) > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular" style={{ color: 'var(--pr-accent)' }}>
+                        {status?.trustedLockedClientsCount} trusted while locked
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -959,6 +975,8 @@ export const McpSettingsPanel: React.FC = () => {
               </div>
             </div>
           </div>
+
+          <DesktopBackgroundSettingsCard />
 
           {/* Live Diagnostics & Violet Telemetry Panel */}
           {diagnostics && (
@@ -1251,6 +1269,16 @@ export const McpSettingsPanel: React.FC = () => {
                   Opt in to Money Manager (Finance) access (off by default; Finance writes still require UI approval)
                 </span>
               </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={newClientAllowWhileLocked}
+                  onChange={(e) => setNewClientAllowWhileLocked(e.target.checked)}
+                />
+                <span>
+                  Allow trusted locked-state access for authorized ordinary records (Safe Notes Vault stays excluded; deletions still require unlock &amp; approval)
+                </span>
+              </label>
               <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setCreateOpen(false)} className="pr-btn px-3 py-1.5">
                   Cancel
@@ -1307,6 +1335,12 @@ export const McpSettingsPanel: React.FC = () => {
                           <>
                             <span aria-hidden="true">·</span>
                             <span style={{ color: 'var(--pr-warning)' }}>Finance opt-in</span>
+                          </>
+                        )}
+                        {c.allowWhileLocked && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span style={{ color: 'var(--pr-accent)' }}>Locked access</span>
                           </>
                         )}
                       </div>
@@ -1457,6 +1491,32 @@ export const McpSettingsPanel: React.FC = () => {
                           }}
                         />
                         <span>Allow Finance</span>
+                      </label>
+                    </div>
+
+                    {/* Trusted Locked-State Access Toggle */}
+                    <div
+                      className="p-3 rounded border flex flex-wrap items-center justify-between gap-2"
+                      style={{ backgroundColor: 'var(--pr-panel-alt-bg)', borderColor: 'var(--pr-border)' }}
+                    >
+                      <div className="flex items-start gap-2">
+                        <Lock size={15} className="shrink-0 mt-0.5" style={{ color: 'var(--pr-accent)' }} />
+                        <div>
+                          <div className="font-medium" style={{ color: 'var(--pr-heading)' }}>
+                            Trusted Locked-State Access (Background &amp; Locked GUI)
+                          </div>
+                          <div style={{ color: 'var(--pr-text-secondary)' }}>
+                            Off by default. Allows this authenticated client to run authorized non-destructive operations on ordinary records while Procurator is locked or minimized to the system tray. Safe Notes Vault stays permanently isolated and deletions still require unlock + UI confirmation.
+                          </div>
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2 font-medium shrink-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={clientAllowWhileLockedDraft}
+                          onChange={(e) => setClientAllowWhileLockedDraft(e.target.checked)}
+                        />
+                        <span>Allow While Locked</span>
                       </label>
                     </div>
 

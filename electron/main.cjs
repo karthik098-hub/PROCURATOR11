@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
@@ -26,6 +26,8 @@ if (process.platform === 'win32') {
 }
 
 const isSafeMode = parseSafeModeFlag(process.argv, process.env);
+const hasBackgroundLaunchFlag =
+  process.argv.includes('--background') || process.argv.includes('--hidden');
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -34,6 +36,7 @@ if (!gotSingleInstanceLock) {
 
 let mainWindow = null;
 let splashWindow = null;
+let tray = null;
 let serverProcess = null;
 let serverPort = 3000;
 let dataDir = null;
@@ -47,6 +50,16 @@ let backendProcessFailure = null;
 let backendStderrBuffer = [];
 let ipcRegistered = false;
 let pendingNotificationActivation = null;
+let isQuitting = false;
+let pendingStartHidden = false;
+let trayBalloonShown = false;
+let trayRefreshTimer = null;
+let lastTrayHealth = null;
+let desktopRuntimeSettings = {
+  keepRunningInTray: true,
+  startWithWindows: false,
+  startHiddenInTray: true,
+};
 
 function parseProcuratorProtocolUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -159,6 +172,397 @@ function getPermanentDataDir() {
     return path.join(appData, 'Procurator');
   }
   return path.join(app.getPath('userData'), 'ProcuratorData');
+}
+
+function getDesktopRuntimeConfigPath() {
+  return path.join(dataDir || getPermanentDataDir(), 'desktop-runtime.json');
+}
+
+function isLoginItemSupported() {
+  return process.platform === 'win32' || process.platform === 'darwin';
+}
+
+function getLoginItemArgs(startHiddenInTray) {
+  const args = [];
+  if (process.defaultApp && process.argv.length >= 2) {
+    args.push(path.resolve(process.argv[1]));
+  }
+  if (startHiddenInTray) {
+    args.push('--background');
+  }
+  return args;
+}
+
+function loadDesktopRuntimeSettings() {
+  const defaults = {
+    keepRunningInTray: true,
+    startWithWindows: false,
+    startHiddenInTray: true,
+  };
+  let loaded = { ...defaults };
+  try {
+    const cfgPath = getDesktopRuntimeConfigPath();
+    if (fs.existsSync(cfgPath)) {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        if (typeof raw.keepRunningInTray === 'boolean') loaded.keepRunningInTray = raw.keepRunningInTray;
+        if (typeof raw.startWithWindows === 'boolean') loaded.startWithWindows = raw.startWithWindows;
+        if (typeof raw.startHiddenInTray === 'boolean') loaded.startHiddenInTray = raw.startHiddenInTray;
+      }
+    }
+  } catch (err) {
+    if (logger) logger.warn('DESKTOP_RUNTIME_CONFIG_READ_FAILED', err instanceof Error ? err.message : String(err));
+  }
+
+  if (isLoginItemSupported()) {
+    try {
+      const loginInfo = app.getLoginItemSettings({
+        path: process.execPath,
+        args: getLoginItemArgs(loaded.startHiddenInTray),
+      });
+      if (loginInfo && typeof loginInfo.openAtLogin === 'boolean' && loginInfo.openAtLogin && !loaded.startWithWindows) {
+        loaded.startWithWindows = true;
+      }
+    } catch {
+      // ignore login item probe errors on unsupported environments
+    }
+  }
+
+  desktopRuntimeSettings = loaded;
+  return loaded;
+}
+
+function applyWindowsStartupLoginItem(settings) {
+  if (!isLoginItemSupported()) {
+    return { supported: false, applied: false };
+  }
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(settings.startWithWindows),
+      openAsHidden: Boolean(settings.startHiddenInTray),
+      path: process.execPath,
+      args: getLoginItemArgs(Boolean(settings.startHiddenInTray)),
+    });
+    if (logger) {
+      logger.info(
+        'LOGIN_ITEM_UPDATED',
+        `openAtLogin=${Boolean(settings.startWithWindows)} hidden=${Boolean(settings.startHiddenInTray)}`
+      );
+    }
+    return { supported: true, applied: true };
+  } catch (err) {
+    if (logger) logger.warn('LOGIN_ITEM_UPDATE_FAILED', err instanceof Error ? err.message : String(err));
+    return { supported: true, applied: false };
+  }
+}
+
+function getBackgroundSettingsPayload(extra = {}) {
+  return {
+    keepRunningInTray: Boolean(desktopRuntimeSettings.keepRunningInTray),
+    startWithWindows: Boolean(desktopRuntimeSettings.startWithWindows),
+    startHiddenInTray: Boolean(desktopRuntimeSettings.startHiddenInTray),
+    loginItemSupported: isLoginItemSupported(),
+    trayActive: Boolean(tray && !tray.isDestroyed()),
+    backendRunning: Boolean(serverProcess),
+    port: serverPort,
+    platform: process.platform,
+    ...extra,
+  };
+}
+
+function updateDesktopRuntimeSettings(patch) {
+  const next = {
+    keepRunningInTray:
+      patch && typeof patch.keepRunningInTray === 'boolean'
+        ? patch.keepRunningInTray
+        : desktopRuntimeSettings.keepRunningInTray,
+    startWithWindows:
+      patch && typeof patch.startWithWindows === 'boolean'
+        ? patch.startWithWindows
+        : desktopRuntimeSettings.startWithWindows,
+    startHiddenInTray:
+      patch && typeof patch.startHiddenInTray === 'boolean'
+        ? patch.startHiddenInTray
+        : desktopRuntimeSettings.startHiddenInTray,
+  };
+  desktopRuntimeSettings = next;
+
+  try {
+    const cfgPath = getDesktopRuntimeConfigPath();
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    const tmpPath = `${cfgPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmpPath, cfgPath);
+  } catch (err) {
+    if (logger) logger.warn('DESKTOP_RUNTIME_CONFIG_WRITE_FAILED', err instanceof Error ? err.message : String(err));
+  }
+
+  const loginRes = applyWindowsStartupLoginItem(next);
+  updateTrayMenu();
+  const payload = getBackgroundSettingsPayload({ loginItemApplied: loginRes.applied });
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('procurator:background-settings-changed', payload);
+    } catch {
+      // ignore closed webContents
+    }
+  }
+  return payload;
+}
+
+function fetchLocalHealthSummary() {
+  return new Promise((resolve) => {
+    if (!serverProcess || !serverPort) {
+      resolve(null);
+      return;
+    }
+    const req = http.get(
+      {
+        hostname: '127.0.0.1',
+        port: serverPort,
+        path: '/api/health',
+        timeout: 1200,
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+          if (body.length > 32768) req.destroy();
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(body);
+            lastTrayHealth = parsed;
+            resolve(parsed);
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function lockWorkspaceFromTray() {
+  if (!serverProcess || !serverPort) return;
+  const req = http.request(
+    {
+      hostname: '127.0.0.1',
+      port: serverPort,
+      path: '/api/security/app/lock',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
+      timeout: 2000,
+    },
+    (res) => {
+      res.resume();
+      void fetchLocalHealthSummary().then(() => updateTrayMenu());
+    }
+  );
+  req.on('error', () => {});
+  req.write('{}');
+  req.end();
+}
+
+function resolveTrayNativeIcon() {
+  const candidates = [
+    logoAsset && logoAsset.filePath,
+    path.join(app.getAppPath(), 'public', 'assets', 'branding', 'procurator-logo.png'),
+    path.join(app.getAppPath(), 'public', 'icon.png'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        let img = nativeImage.createFromPath(candidate);
+        if (img && !img.isEmpty()) {
+          const targetSize = process.platform === 'win32' ? 16 : 22;
+          img = img.resize({ width: targetSize, height: targetSize, quality: 'best' });
+          return img;
+        }
+      }
+    } catch {
+      // try next icon candidate
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function openOrCreateMainWindow(reason = 'tray-open') {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!mainWindow.isVisible()) mainWindow.show();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+    updateTrayMenu();
+    return;
+  }
+  if (serverProcess && serverPort) {
+    if (logger) logger.info('OPEN_MAIN_WINDOW_FROM_TRAY', `reason=${reason} port=${serverPort}`);
+    createMainWindow(serverPort, activeAttemptToken, { showImmediatelyWhenReady: true });
+    return;
+  }
+  if (!startupInProgress) {
+    createSplashWindow();
+    void runStartupSequence({ startHidden: false });
+  }
+}
+
+function quitApplication(reason = 'user-quit') {
+  if (isQuitting) return;
+  isQuitting = true;
+  if (logger) logger.info('APP_GENUINE_QUIT', `reason=${reason}`);
+  if (trayRefreshTimer) {
+    clearInterval(trayRefreshTimer);
+    trayRefreshTimer = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignore tray destroy error
+    }
+    tray = null;
+  }
+  if (watchdog) watchdog.stop();
+  cleanupExternalOpenStaging();
+  stopBackendProcess();
+  app.quit();
+}
+
+function updateTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const health = lastTrayHealth;
+  const windowVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+  let mcpLabel = 'MCP Server: Starting...';
+  if (health) {
+    if (!health.mcpEnabled) {
+      mcpLabel = 'MCP Server: Disabled';
+    } else if (health.appLocked) {
+      mcpLabel =
+        Number(health.mcpTrustedLockedClientsCount || 0) > 0
+          ? `MCP: Active While Locked (${health.mcpTrustedLockedClientsCount} trusted)`
+          : 'MCP: Blocked (App Locked)';
+    } else {
+      mcpLabel = 'MCP Server: Running (Loopback)';
+    }
+  }
+  const pendingCount = Number((health && health.mcpPendingApprovalsCount) || 0);
+  const canLockNow = Boolean(health && health.appLockEnabled && !health.appLocked);
+
+  const template = [
+    {
+      label: `Procurator · 127.0.0.1:${serverPort}`,
+      enabled: false,
+    },
+    {
+      label: mcpLabel,
+      enabled: false,
+    },
+  ];
+  if (pendingCount > 0) {
+    template.push({
+      label: `Pending MCP Approvals (${pendingCount}) — Open to Review`,
+      click: () => openOrCreateMainWindow('tray-pending-approvals'),
+    });
+  }
+  template.push(
+    { type: 'separator' },
+    {
+      label: windowVisible ? 'Focus Procurator' : 'Open Procurator',
+      click: () => openOrCreateMainWindow('tray-menu-open'),
+    }
+  );
+  if (windowVisible) {
+    template.push({
+      label: 'Hide to System Tray',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.hide();
+          updateTrayMenu();
+        }
+      },
+    });
+  }
+  if (canLockNow) {
+    template.push({
+      label: 'Lock Workspace',
+      click: () => lockWorkspaceFromTray(),
+    });
+  }
+  template.push(
+    { type: 'separator' },
+    {
+      label: 'Keep Running in System Tray on Close',
+      type: 'checkbox',
+      checked: Boolean(desktopRuntimeSettings.keepRunningInTray),
+      click: (menuItem) => {
+        updateDesktopRuntimeSettings({ keepRunningInTray: Boolean(menuItem.checked) });
+      },
+    }
+  );
+  if (isLoginItemSupported()) {
+    template.push({
+      label: 'Start Automatically with Windows (Hidden)',
+      type: 'checkbox',
+      checked: Boolean(desktopRuntimeSettings.startWithWindows),
+      click: (menuItem) => {
+        updateDesktopRuntimeSettings({
+          startWithWindows: Boolean(menuItem.checked),
+          startHiddenInTray: true,
+        });
+      },
+    });
+  }
+  template.push(
+    { type: 'separator' },
+    {
+      label: 'Quit Procurator (Stop Background Service)',
+      click: () => quitApplication('tray-quit'),
+    }
+  );
+
+  tray.setToolTip(`Procurator — ${mcpLabel}`);
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function ensureSystemTray() {
+  if (tray && !tray.isDestroyed()) {
+    updateTrayMenu();
+    return;
+  }
+  try {
+    tray = new Tray(resolveTrayNativeIcon());
+    tray.setToolTip('Procurator — Local Workspace & MCP');
+    tray.on('double-click', () => openOrCreateMainWindow('tray-double-click'));
+    tray.on('click', () => {
+      if (process.platform !== 'darwin') {
+        void fetchLocalHealthSummary().then(() => updateTrayMenu());
+      }
+    });
+    tray.on('right-click', () => {
+      void fetchLocalHealthSummary().then(() => {
+        updateTrayMenu();
+        if (tray && !tray.isDestroyed()) tray.popUpContextMenu();
+      });
+    });
+    void fetchLocalHealthSummary().then(() => updateTrayMenu());
+    if (!trayRefreshTimer) {
+      trayRefreshTimer = setInterval(() => {
+        if (!tray || tray.isDestroyed() || isQuitting) return;
+        void fetchLocalHealthSummary().then(() => updateTrayMenu());
+      }, 15000);
+      if (typeof trayRefreshTimer.unref === 'function') {
+        trayRefreshTimer.unref();
+      }
+    }
+  } catch (err) {
+    if (logger) logger.warn('TRAY_INIT_FAILED', err instanceof Error ? err.message : String(err));
+  }
 }
 
 function isPathInsideDir(rootDir, targetPath) {
@@ -597,8 +1001,38 @@ function createMainWindow(port, attemptToken) {
     }
   });
 
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && desktopRuntimeSettings.keepRunningInTray && serverProcess) {
+      event.preventDefault();
+      ensureSystemTray();
+      mainWindow.hide();
+      if (logger) logger.info('WINDOW_HIDDEN_TO_TRAY', 'Main window closed to system tray; backend & MCP remain active');
+      void fetchLocalHealthSummary().then(() => updateTrayMenu());
+      if (process.platform === 'win32' && !trayBalloonShown && tray && !tray.isDestroyed() && typeof tray.displayBalloon === 'function') {
+        trayBalloonShown = true;
+        try {
+          tray.displayBalloon({
+            title: 'Procurator Running in Background',
+            content: 'Local backend and MCP server remain active in the system tray. Right-click the tray icon to open or quit.',
+          });
+        } catch {
+          // ignore unsupported balloon errors
+        }
+      }
+    }
+  });
+
+  mainWindow.on('show', () => {
+    updateTrayMenu();
+  });
+
+  mainWindow.on('hide', () => {
+    updateTrayMenu();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    updateTrayMenu();
   });
 
   const targetUrl = `http://127.0.0.1:${port}${isSafeMode ? '?safeMode=1' : ''}`;
@@ -652,7 +1086,7 @@ function registerAllIpcHandlers() {
 
   ipcMain.handle('procuratorSplash:close-app', (event) => {
     if (!splashWindow || event.sender !== splashWindow.webContents) return false;
-    app.quit();
+    quitApplication('splash-close-app');
     return true;
   });
 
@@ -722,8 +1156,36 @@ function registerAllIpcHandlers() {
   });
 
   ipcMain.handle('procurator:close-app', () => {
-    app.quit();
+    quitApplication('ipc-close-app');
     return true;
+  });
+
+  ipcMain.handle('procurator:quit-app', (event) => {
+    if (!isTrustedMainWindowIpcEvent(event)) return false;
+    quitApplication('ipc-quit-app');
+    return true;
+  });
+
+  ipcMain.handle('procurator:hide-to-tray', (event) => {
+    if (!isTrustedMainWindowIpcEvent(event)) return false;
+    ensureSystemTray();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
+      updateTrayMenu();
+    }
+    return true;
+  });
+
+  ipcMain.handle('procurator:get-background-settings', (event) => {
+    if (!isTrustedMainWindowIpcEvent(event)) return null;
+    return getBackgroundSettingsPayload();
+  });
+
+  ipcMain.handle('procurator:update-background-settings', (event, patch) => {
+    if (!isTrustedMainWindowIpcEvent(event)) {
+      throw new Error('PERMISSION_DENIED: Untrusted background settings IPC sender');
+    }
+    return updateDesktopRuntimeSettings(patch && typeof patch === 'object' ? patch : {});
   });
 
   ipcMain.handle('procurator:get-info', () => ({
@@ -733,6 +1195,7 @@ function registerAllIpcHandlers() {
     port: serverPort,
     safeMode: isSafeMode,
     logPath: logger ? logger.logPath : path.join(dataDir || '', 'logs', 'startup.log'),
+    backgroundSettings: getBackgroundSettingsPayload(),
   }));
 
   ipcMain.handle('procurator:open-data-folder', async () => {
@@ -781,7 +1244,7 @@ function registerAllIpcHandlers() {
     const ext = path.extname(resolvedTarget).toLowerCase();
     if (ext === '.exe' || ext === '.msi') {
       spawn(resolvedTarget, [], { detached: true, stdio: 'ignore' }).unref();
-      setTimeout(() => app.quit(), 400);
+      setTimeout(() => quitApplication('installer-launch'), 400);
       return { launched: true, quitting: true };
     }
     await shell.showItemInFolder(resolvedTarget);
@@ -789,6 +1252,7 @@ function registerAllIpcHandlers() {
   });
 
   ipcMain.handle('procurator:restart', () => {
+    isQuitting = true;
     app.relaunch();
     app.exit(0);
   });
@@ -1508,8 +1972,12 @@ async function retryStartupSequence() {
   return true;
 }
 
-async function runStartupSequence() {
+async function runStartupSequence(options = {}) {
   if (startupInProgress) return;
+  const startHidden = Boolean(
+    options && typeof options.startHidden === 'boolean' ? options.startHidden : pendingStartHidden
+  );
+  pendingStartHidden = false;
   startupInProgress = true;
   const attemptToken = ++activeAttemptToken;
   const timeouts = getStartupTimeoutConfig();
@@ -1573,11 +2041,23 @@ async function runStartupSequence() {
     });
     if (attemptToken !== activeAttemptToken) return;
 
+    lastTrayHealth = healthRes.health || null;
     if (logger) {
       logger.info(
         'BACKEND_HEALTH_OK',
-        `elapsedMs=${healthRes.elapsedMs} dbInitMs=${healthRes.health.dbInitMs ?? 'n/a'} schemaVersion=${healthRes.health.schemaVersion} appLocked=${healthRes.health.appLocked}`
+        `elapsedMs=${healthRes.elapsedMs} dbInitMs=${healthRes.health.dbInitMs ?? 'n/a'} schemaVersion=${healthRes.health.schemaVersion} appLocked=${healthRes.health.appLocked} startHidden=${startHidden}`
       );
+    }
+
+    ensureSystemTray();
+
+    if (startHidden) {
+      if (watchdog) watchdog.stop();
+      startupInProgress = false;
+      stateMachine.transition(STARTUP_STAGES.READY, 'Running in background system tray.');
+      if (logger) logger.info('BACKGROUND_STARTUP_READY', `port=${serverPort} hidden=true`);
+      updateTrayMenu();
+      return;
     }
 
     // 4. Verified DB connectivity via /api/health; open renderer to run security & workspace bootstrap
@@ -1601,12 +2081,20 @@ app.on('second-instance', (_event, commandLine) => {
   if (protocolAct) {
     forwardOrStoreNotificationActivation(protocolAct);
   }
+  const wantsHidden =
+    Array.isArray(commandLine) &&
+    (commandLine.includes('--background') || commandLine.includes('--hidden')) &&
+    !protocolAct;
+  if (wantsHidden) return;
+
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (!mainWindow.isVisible()) mainWindow.show();
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
   } else if (splashWindow && !splashWindow.isDestroyed()) {
     splashWindow.focus();
+  } else {
+    openOrCreateMainWindow('second-instance');
   }
 });
 
@@ -1641,12 +2129,30 @@ app.whenReady().then(async () => {
   dataDir = getPermanentDataDir();
   cleanupExternalOpenStaging();
   logger = new StartupLogger(dataDir);
+  loadDesktopRuntimeSettings();
+
+  let openedAtLoginHidden = false;
+  if (isLoginItemSupported()) {
+    try {
+      const loginInfo = app.getLoginItemSettings();
+      if (loginInfo && (loginInfo.wasOpenedAsHidden || (loginInfo.wasOpenedAtLogin && desktopRuntimeSettings.startHiddenInTray))) {
+        openedAtLoginHidden = true;
+      }
+    } catch {
+      // ignore login item query failure
+    }
+  }
+  const shouldStartHidden =
+    !pendingNotificationActivation &&
+    !isSafeMode &&
+    (hasBackgroundLaunchFlag || openedAtLoginHidden);
+
   logger.info(
     'APP_LAUNCH',
-    `version=${app.getVersion()} packaged=${app.isPackaged} platform=${process.platform} arch=${process.arch} safeMode=${isSafeMode} dataDir=${dataDir}`
+    `version=${app.getVersion()} packaged=${app.isPackaged} platform=${process.platform} arch=${process.arch} safeMode=${isSafeMode} startHidden=${shouldStartHidden} keepRunningInTray=${desktopRuntimeSettings.keepRunningInTray} dataDir=${dataDir}`
   );
 
-  // Resolve and verify official logo BEFORE showing splash window
+  // Resolve and verify official logo BEFORE showing splash window or tray icon
   logoAsset = resolveBrandingLogo({
     appPath: app.getAppPath(),
     resourcesPath: process.resourcesPath || null,
@@ -1667,7 +2173,10 @@ app.whenReady().then(async () => {
 
   // Register ALL IPC handlers BEFORE creating any BrowserWindow
   registerAllIpcHandlers();
-  createSplashWindow();
+  if (!shouldStartHidden) {
+    createSplashWindow();
+  }
+  pendingStartHidden = shouldStartHidden;
   await runStartupSequence();
 }).catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
@@ -1676,6 +2185,11 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  if (!isQuitting && desktopRuntimeSettings.keepRunningInTray && serverProcess) {
+    ensureSystemTray();
+    if (logger) logger.info('WINDOW_ALL_CLOSED_TRAY_KEEPALIVE', 'Keeping backend & MCP server alive in system tray');
+    return;
+  }
   if (watchdog) watchdog.stop();
   cleanupExternalOpenStaging();
   stopBackendProcess();
@@ -1685,6 +2199,19 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
+  if (trayRefreshTimer) {
+    clearInterval(trayRefreshTimer);
+    trayRefreshTimer = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    try {
+      tray.destroy();
+    } catch {
+      // ignore
+    }
+    tray = null;
+  }
   if (watchdog) watchdog.stop();
   cleanupExternalOpenStaging();
   stopBackendProcess();

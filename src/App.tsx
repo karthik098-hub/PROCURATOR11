@@ -9,7 +9,7 @@ import { AppShell } from './client/components/AppShell';
 import { StartupRecoveryScreen } from './client/components/StartupRecoveryScreen';
 import { StartupSplashScreen } from './client/components/StartupSplashScreen';
 import { DragDropProvider } from './client/context/DragDropContext';
-import { ProcuratorProvider, useProcurator } from './client/context/ProcuratorContext';
+import { ProcuratorProvider, TabScopeProvider, useProcurator } from './client/context/ProcuratorContext';
 import { HomeDashboard } from './client/modules/HomeDashboard';
 import {
   markSkipRestoreLastViewOnce,
@@ -284,6 +284,8 @@ class ModuleErrorBoundary extends React.Component<ModuleErrorBoundaryProps, Modu
 const ActiveModuleView: React.FC = () => {
   const {
     activeModule,
+    tabs,
+    activeTabId,
     navigate,
     loaded,
     appLocked,
@@ -451,7 +453,6 @@ const ActiveModuleView: React.FC = () => {
   // - Running in Web browser mode (no native Electron splash) until dismissed
   // - OR running in Desktop mode with custom/default video enabled (single coordinated handoff)
   const showReactSplash = !startupDismissed && (!isDesktop || shouldPlayDesktopVideo);
-  const { tabs, activeTabId } = useProcurator();
 
   return (
     <>
@@ -471,36 +472,43 @@ const ActiveModuleView: React.FC = () => {
           <AppLockScreen />
         ) : (
           <AppShell>
-            {tabs.map((tab) => (
-              <div
-                key={tab.id}
-                style={{
-                  display: tab.id === activeTabId ? 'flex' : 'none',
-                  flexDirection: 'column',
-                  flex: 1,
-                  height: '100%',
-                  overflow: 'hidden',
-                }}
-              >
-                <ModuleErrorBoundary
-                  moduleId={tab.moduleId}
-                  onGoSafeHome={() => {
-                    markSkipRestoreLastViewOnce();
-                    navigate('home', { label: 'Home' });
-                  }}
-                >
-                  <Suspense
-                    fallback={
-                      <div className="flex items-center justify-center h-40 text-xs" style={{ color: 'var(--pr-text-muted)' }}>
-                        Loading module...
-                      </div>
-                    }
+            {tabs.map((tab) => {
+              const effectiveModuleId = tab.id === activeTabId ? activeModule : tab.moduleId;
+              return (
+                <TabScopeProvider key={tab.id} tabId={tab.id}>
+                  <div
+                    data-tab-id={tab.id}
+                    data-tab-module={effectiveModuleId}
+                    data-tab-active={tab.id === activeTabId ? 'true' : 'false'}
+                    style={{
+                      display: tab.id === activeTabId ? 'flex' : 'none',
+                      flexDirection: 'column',
+                      flex: 1,
+                      height: '100%',
+                      overflow: 'hidden',
+                    }}
                   >
-                    {renderModuleForModuleId(tab.moduleId)}
-                  </Suspense>
-                </ModuleErrorBoundary>
-              </div>
-            ))}
+                    <ModuleErrorBoundary
+                      moduleId={effectiveModuleId}
+                      onGoSafeHome={() => {
+                        markSkipRestoreLastViewOnce();
+                        navigate('home', { label: 'Home' });
+                      }}
+                    >
+                      <Suspense
+                        fallback={
+                          <div className="flex items-center justify-center h-40 text-xs" style={{ color: 'var(--pr-text-muted)' }}>
+                            Loading module...
+                          </div>
+                        }
+                      >
+                        {renderModuleForModuleId(effectiveModuleId)}
+                      </Suspense>
+                    </ModuleErrorBoundary>
+                  </div>
+                </TabScopeProvider>
+              );
+            })}
             <Suspense fallback={null}>
               <GlobalOverlays />
             </Suspense>

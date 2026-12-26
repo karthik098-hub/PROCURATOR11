@@ -364,6 +364,7 @@ export interface McpClientPublic {
   permissions: McpModulePermissions;
   scopes: McpClientScopes;
   financialOptIn: boolean;
+  allowWhileLocked: boolean;
   lastUsedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -457,6 +458,7 @@ export interface McpServerStatusPayload {
   stdioArgs: string[];
   activeSessionsCount: number;
   activeClientsCount: number;
+  trustedLockedClientsCount: number;
   pendingApprovalsCount: number;
   lastRequestAt: string | null;
   toolCountTotal: number;
@@ -487,6 +489,7 @@ export interface McpDiagnosticsPayload {
     clientType: McpClientType;
     preset: McpPermissionPreset;
     status: 'active' | 'revoked';
+    allowWhileLocked: boolean;
     authorizedToolCount: number;
   }>;
 }

@@ -9,6 +9,16 @@ contextBridge.exposeInMainWorld('procuratorDesktop', {
   launchInstallerAndQuit: (installerPath) => ipcRenderer.invoke('procurator:launch-installer', installerPath),
   restartApp: () => ipcRenderer.invoke('procurator:restart'),
   closeApp: () => ipcRenderer.invoke('procurator:close-app'),
+  quitApp: () => ipcRenderer.invoke('procurator:quit-app'),
+  hideToTray: () => ipcRenderer.invoke('procurator:hide-to-tray'),
+  getBackgroundSettings: () => ipcRenderer.invoke('procurator:get-background-settings'),
+  updateBackgroundSettings: (patch) => ipcRenderer.invoke('procurator:update-background-settings', patch || {}),
+  onBackgroundSettingsChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('procurator:background-settings-changed', listener);
+    return () => ipcRenderer.removeListener('procurator:background-settings-changed', listener);
+  },
   signalReady: (options) => ipcRenderer.invoke('procurator:app-ready', options || {}),
   reportStartupProgress: (stage, message, meta) =>
     ipcRenderer.invoke('procurator:startup-progress', { stage, message, ...(meta || {}) }),

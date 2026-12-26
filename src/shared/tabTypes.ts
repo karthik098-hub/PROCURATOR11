@@ -1,5 +1,5 @@
 import type { ModuleId } from './types';
-import type { NavLocation } from './navigationEngine';
+import type { NavHistoryState, NavLocation } from './navigationEngine';
 
 export interface TabItem {
   id: string;
@@ -10,6 +10,10 @@ export interface TabItem {
   isSuspended: boolean;
   lastActiveAt: number;
   hasUnsavedChanges?: boolean;
+}
+
+export interface ClosedTabItem extends TabItem {
+  history?: NavHistoryState;
 }
 
 export type TabOperatingMode = 'active-desktop' | 'background' | 'full-exit';

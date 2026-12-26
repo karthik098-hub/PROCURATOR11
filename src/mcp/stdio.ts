@@ -90,15 +90,6 @@ async function startStdioBridge(serverUrl: URL, token: string): Promise<void> {
 async function startStandaloneStdio(token: string): Promise<void> {
   const store = new ProcuratorDatabase();
   const security = new SecurityService(store);
-
-  // Fail closed if Application Lock is enabled — standalone stdio cannot hold an interactive PIN session!
-  if (security.getConfig().appLockEnabled) {
-    console.error(
-      '[Procurator MCP stdio] Denied: Procurator Application Lock is enabled and no live unlocked server was detected. Start Procurator and unlock locally first.'
-    );
-    process.exit(1);
-  }
-
   const auth = new McpAuthService(store, security);
   const cfg = auth.getServerConfig();
   if (!cfg.enabled) {
@@ -109,6 +100,14 @@ async function startStandaloneStdio(token: string): Promise<void> {
   }
 
   const client = auth.authenticateBearerToken(token);
+  // Fail closed when Application Lock is enabled unless this specific authenticated client has explicit trusted locked-state access.
+  if (security.getConfig().appLockEnabled && !client.allowWhileLocked) {
+    console.error(
+      '[Procurator MCP stdio] Denied: Procurator Application Lock is enabled and this client does not have Trusted Locked-State Access enabled. Unlock Procurator locally or enable locked-state access for this client.'
+    );
+    process.exit(1);
+  }
+
   const approvals = new McpApprovalService(store, auth, security);
   const rt = createMcpRuntime({ store, auth, approvals });
   const tools = createAllMcpTools(rt);

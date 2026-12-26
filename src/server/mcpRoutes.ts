@@ -110,7 +110,10 @@ export function createMcpRouters(
   };
 
   security.subscribeAppLock(() => {
-    void closeAllTransports();
+    void closeTransportsMatching((entry) => {
+      const fresh = auth.getAuthenticatedClientById(entry.clientId);
+      return !(fresh && fresh.status === 'active' && fresh.allowWhileLocked);
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -140,17 +143,6 @@ export function createMcpRouters(
         return;
       }
 
-      if (!security.isAppUnlockedState()) {
-        sendJsonRpcError(
-          res,
-          423,
-          'APP_LOCKED',
-          'Procurator is locked. Unlock Procurator locally to resume MCP access.',
-          req.body
-        );
-        return;
-      }
-
       const contentLengthHeader = Number(req.headers['content-length'] || 0);
       const parsedBodySize = req.body ? Buffer.byteLength(JSON.stringify(req.body), 'utf8') : 0;
       if (Math.max(contentLengthHeader, parsedBodySize) > cfg.maxPayloadBytes) {
@@ -171,6 +163,17 @@ export function createMcpRouters(
           : null;
       const client = auth.authenticateBearerToken(rawBearer);
       auth.checkRateLimit(client.id);
+
+      if (!security.isAppUnlockedState() && !client.allowWhileLocked) {
+        sendJsonRpcError(
+          res,
+          423,
+          'APP_LOCKED',
+          'Procurator is locked. Unlock Procurator locally or enable Trusted Locked-State Access for this client.',
+          req.body
+        );
+        return;
+      }
 
       const sidHeader = req.headers['mcp-session-id'];
       const sessionId =

@@ -255,7 +255,7 @@ export const TabNavigationBar: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    openNewTab(tab.moduleId, { entityId: tab.location.entityId, params: tab.location.params, label: tab.title, title: tab.title });
+                    duplicateTab(tab.id);
                     setContextMenuTabId(null);
                   }}
                   className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--pr-button-hover)] cursor-pointer"
@@ -263,6 +263,19 @@ export const TabNavigationBar: React.FC = () => {
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Duplicate Tab</span>
                 </button>
+                {recentlyClosedTabs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      reopenClosedTab();
+                      setContextMenuTabId(null);
+                    }}
+                    className="w-full text-left px-3 py-1.5 flex items-center gap-2 hover:bg-[var(--pr-button-hover)] cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Reopen Closed Tab</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => startRename(tab)}

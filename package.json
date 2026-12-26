@@ -15,7 +15,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/procurator.test.ts && tsx tests/mcp.test.ts && tsx tests/violet-mcp.test.ts && tsx tests/startup.test.ts && tsx tests/reader-largefile.test.ts && tsx tests/planning-calendar.test.ts && tsx tests/theme-keyboard-money-search.test.ts && tsx tests/projects-adaptive.test.ts && tsx tests/activity-categories-analytics.test.ts && tsx tests/lan-sync.test.ts && tsx tests/ui-tokens-and-file-repair.test.ts && tsx tests/custom-theme.test.ts && tsx tests/offline-viewer-integration.test.ts && tsx tests/chatgpt-images-paste.test.ts && tsx tests/offline-notifications.test.ts && tsx tests/notes-recovery-images-links-youtube.test.ts && tsx tests/bloc.test.ts && tsx tests/component-notes.test.ts",
+    "test": "tsx tests/procurator.test.ts && tsx tests/mcp.test.ts && tsx tests/violet-mcp.test.ts && tsx tests/mcp-background-locked.test.ts && tsx tests/startup.test.ts && tsx tests/reader-largefile.test.ts && tsx tests/planning-calendar.test.ts && tsx tests/theme-keyboard-money-search.test.ts && tsx tests/projects-adaptive.test.ts && tsx tests/activity-categories-analytics.test.ts && tsx tests/lan-sync.test.ts && tsx tests/ui-tokens-and-file-repair.test.ts && tsx tests/custom-theme.test.ts && tsx tests/offline-viewer-integration.test.ts && tsx tests/chatgpt-images-paste.test.ts && tsx tests/offline-notifications.test.ts && tsx tests/notes-recovery-images-links-youtube.test.ts && tsx tests/bloc.test.ts && tsx tests/component-notes.test.ts && tsx tests/tab-navigation.test.ts",
     "mcp:stdio": "tsx src/mcp/stdio.ts",
     "prepare:windows-runtime": "node scripts/prepare-windows-runtime.cjs"
   },

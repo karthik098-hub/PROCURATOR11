@@ -49,6 +49,7 @@ export interface AuthenticatedMcpClient {
   permissions: McpModulePermissions;
   scopes: McpClientScopes;
   financialOptIn: boolean;
+  allowWhileLocked: boolean;
 }
 
 export interface TargetScopeContext {
@@ -132,12 +133,16 @@ export class McpAuthService {
     if (!cfg.enabled) {
       throw new McpAuthError(503, 'MCP_DISABLED', 'Local MCP integration server is currently disabled.');
     }
-    if (!this.security.isAppUnlockedState()) {
-      throw new McpAuthError(423, 'APP_LOCKED', 'Procurator is locked. Unlock Procurator locally first.');
-    }
     const fresh = this.getAuthenticatedClientById(client.id) || client;
     if (fresh.status !== 'active') {
       throw new McpAuthError(401, 'CLIENT_REVOKED', 'This MCP client credential has been revoked.');
+    }
+    if (!this.security.isAppUnlockedState() && !fresh.allowWhileLocked) {
+      throw new McpAuthError(
+        423,
+        'APP_LOCKED',
+        'Procurator is locked. Unlock Procurator locally or enable Trusted Locked-State Access for this client.'
+      );
     }
     return fresh;
   }
@@ -308,6 +313,11 @@ export class McpAuthService {
     const activeClientsCount = (
       this.db.prepare("SELECT COUNT(*) as c FROM mcp_clients WHERE status = 'active'").get() as { c: number }
     ).c;
+    const trustedLockedClientsCount = (
+      this.db
+        .prepare("SELECT COUNT(*) as c FROM mcp_clients WHERE status = 'active' AND allow_while_locked = 1")
+        .get() as { c: number }
+    ).c;
     const pendingApprovalsCount = (
       this.db
         .prepare("SELECT COUNT(*) as c FROM mcp_pending_approvals WHERE status = 'pending' AND expires_at > ?")
@@ -339,6 +349,7 @@ export class McpAuthService {
       ],
       activeSessionsCount,
       activeClientsCount,
+      trustedLockedClientsCount,
       pendingApprovalsCount,
       lastRequestAt: this.lastRequestAt || (lastRow ? String(lastRow.created_at) : null),
       toolCountTotal,
@@ -406,6 +417,7 @@ export class McpAuthService {
         clientType: c.clientType,
         preset: c.preset,
         status: c.status,
+        allowWhileLocked: c.allowWhileLocked,
         authorizedToolCount:
           c.status === 'active'
             ? countAuthorizedTools({
@@ -417,6 +429,7 @@ export class McpAuthService {
                 permissions: c.permissions,
                 scopes: c.scopes,
                 financialOptIn: c.financialOptIn,
+                allowWhileLocked: c.allowWhileLocked,
               })
             : 0,
       })),
@@ -429,6 +442,7 @@ export class McpAuthService {
 
   private mapClientRow(r: Record<string, unknown>): McpClientPublic {
     const financialOptIn = Boolean(r.financial_opt_in);
+    const allowWhileLocked = Boolean(r.allow_while_locked);
     const parsedPerms = parseJsonSafe<Record<string, Partial<McpCrudPermission>>>(
       String(r.permissions_json || '{}'),
       {}
@@ -443,6 +457,7 @@ export class McpAuthService {
       permissions: normalizePermissions(parsedPerms, financialOptIn),
       scopes: parseJsonSafe<McpClientScopes>(String(r.scopes_json || '{}'), {}),
       financialOptIn,
+      allowWhileLocked,
       lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
@@ -476,6 +491,7 @@ export class McpAuthService {
       permissions: pub.permissions,
       scopes: pub.scopes,
       financialOptIn: pub.financialOptIn,
+      allowWhileLocked: pub.allowWhileLocked,
     };
   }
 
@@ -486,6 +502,7 @@ export class McpAuthService {
     permissions?: Partial<Record<string, Partial<McpCrudPermission>>>;
     scopes?: McpClientScopes;
     financialOptIn?: boolean;
+    allowWhileLocked?: boolean;
   }): { client: McpClientPublic; secretToken: string } {
     const name = String(input.name || '').trim();
     if (!name || name.length > 80) {
@@ -499,6 +516,7 @@ export class McpAuthService {
         ? input.clientType
         : 'custom';
     const financialOptIn = Boolean(input.financialOptIn);
+    const allowWhileLocked = Boolean(input.allowWhileLocked);
     // Violet starts strictly locked with NO permissions until user explicitly authorizes!
     const preset: McpPermissionPreset =
       input.preset !== undefined ? input.preset : clientType === 'violet' ? 'no_access' : 'read_only';
@@ -526,9 +544,9 @@ export class McpAuthService {
       .prepare(
         `INSERT INTO mcp_clients (
           id, name, client_type, token_hash, token_salt, token_prefix, status,
-          preset, permissions_json, scopes_json, financial_opt_in,
+          preset, permissions_json, scopes_json, financial_opt_in, allow_while_locked,
           last_used_at, created_at, updated_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULL, ?, ?, NULL)`
+        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL, ?, ?, NULL)`
       )
       .run(
         id,
@@ -541,6 +559,7 @@ export class McpAuthService {
         JSON.stringify(permissions),
         JSON.stringify(scopes),
         financialOptIn ? 1 : 0,
+        allowWhileLocked ? 1 : 0,
         ts,
         ts
       );
@@ -561,6 +580,7 @@ export class McpAuthService {
       permissions?: Partial<Record<string, Partial<McpCrudPermission>>>;
       scopes?: McpClientScopes;
       financialOptIn?: boolean;
+      allowWhileLocked?: boolean;
     }
   ): McpClientPublic {
     const existing = this.getClientPublic(clientId);
@@ -574,6 +594,8 @@ export class McpAuthService {
     const clientType = patch.clientType !== undefined ? patch.clientType : existing.clientType;
     const financialOptIn =
       patch.financialOptIn !== undefined ? Boolean(patch.financialOptIn) : existing.financialOptIn;
+    const allowWhileLocked =
+      patch.allowWhileLocked !== undefined ? Boolean(patch.allowWhileLocked) : existing.allowWhileLocked;
     const preset: McpPermissionPreset = patch.preset !== undefined ? patch.preset : existing.preset;
 
     let permissions: McpModulePermissions;
@@ -604,7 +626,7 @@ export class McpAuthService {
     this.db
       .prepare(
         `UPDATE mcp_clients
-         SET name = ?, client_type = ?, preset = ?, permissions_json = ?, scopes_json = ?, financial_opt_in = ?, updated_at = ?
+         SET name = ?, client_type = ?, preset = ?, permissions_json = ?, scopes_json = ?, financial_opt_in = ?, allow_while_locked = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -614,6 +636,7 @@ export class McpAuthService {
         JSON.stringify(permissions),
         JSON.stringify(scopes),
         financialOptIn ? 1 : 0,
+        allowWhileLocked ? 1 : 0,
         ts,
         clientId
       );
@@ -887,7 +910,18 @@ export class McpAuthService {
 
   public onAppLocked(): void {
     const ts = nowIso();
-    this.revokeAllActiveSessions('app_locked');
+    // Immediately revoke all sessions belonging to clients that do NOT have explicit Trusted Locked-State Access.
+    // Explicitly trusted clients (allow_while_locked = 1) remain re-verified live on every tool call.
+    this.db
+      .prepare(
+        `UPDATE mcp_sessions
+         SET revoked_at = COALESCE(revoked_at, ?)
+         WHERE revoked_at IS NULL
+           AND client_id NOT IN (
+             SELECT id FROM mcp_clients WHERE status = 'active' AND allow_while_locked = 1
+           )`
+      )
+      .run(ts);
     this.db
       .prepare(
         `UPDATE mcp_pending_approvals
@@ -925,9 +959,6 @@ export class McpAuthService {
     if (!cfg.enabled) {
       return { allowed: false, code: 'MCP_DISABLED', reason: 'Local MCP integration server is currently disabled.' };
     }
-    if (!this.security.isAppUnlockedState()) {
-      return { allowed: false, code: 'APP_LOCKED', reason: 'Procurator is locked. Unlock Procurator locally first.' };
-    }
     if (isHardExcludedTarget(String(module))) {
       return {
         allowed: false,
@@ -937,6 +968,13 @@ export class McpAuthService {
     }
     if (client.status !== 'active') {
       return { allowed: false, code: 'CLIENT_REVOKED', reason: 'This MCP client credential has been revoked.' };
+    }
+    if (!this.security.isAppUnlockedState() && !client.allowWhileLocked) {
+      return {
+        allowed: false,
+        code: 'APP_LOCKED',
+        reason: 'Procurator is locked. Unlock Procurator locally or enable Trusted Locked-State Access for this client.',
+      };
     }
     if (module === 'finance' && !client.financialOptIn) {
       return {

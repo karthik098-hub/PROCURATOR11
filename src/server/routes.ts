@@ -13901,6 +13901,8 @@ export function createApiRouter(
       return;
     }
 
+    const mcpStatus = mcpBundle.auth.getStatus();
+
     res.json({
       ok: true,
       ready: true,
@@ -13909,6 +13911,11 @@ export function createApiRouter(
       schemaVersion: store.getSchemaVersion(),
       appVersion: APP_VERSION,
       appLocked: secStatus.appLocked,
+      appLockEnabled: security.getConfig().appLockEnabled,
+      mcpEnabled: mcpStatus.config.enabled,
+      mcpHttpEnabled: mcpStatus.config.httpEnabled,
+      mcpTrustedLockedClientsCount: mcpStatus.trustedLockedClientsCount,
+      mcpPendingApprovalsCount: mcpStatus.pendingApprovalsCount,
       safeMode,
       migrating: false,
       dbInitMs: store.dbInitMs,

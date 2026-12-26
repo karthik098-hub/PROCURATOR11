@@ -61,6 +61,7 @@ import { AppearanceSettingsPanel } from '../components/AppearanceSettingsPanel';
 import { ActivityCategoriesPanel } from '../components/ActivityCategoryManagerModal';
 import { CategoryManagerPanel } from '../components/CategoryManagerModal';
 import { McpSettingsPanel } from '../components/McpSettingsPanel';
+import { DesktopBackgroundSettingsCard } from '../components/DesktopBackgroundSettingsCard';
 import { PrivacySecurityPanel } from '../components/PrivacySecurityPanel';
 import { LanSyncSettingsPanel } from '../components/LanSyncSettingsPanel';
 import { StartupSettingsPanel } from '../components/StartupSettingsPanel';
@@ -668,6 +669,9 @@ export const SettingsModule: React.FC = () => {
 
               {/* Startup Experience Section */}
               <StartupSettingsPanel preferences={preferences} updatePreferences={updatePreferences} />
+
+              {/* Desktop System Tray & Background Service */}
+              <DesktopBackgroundSettingsCard />
             </div>
           )}
 

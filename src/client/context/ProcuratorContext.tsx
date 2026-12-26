@@ -25,7 +25,14 @@ import {
   updateCurrentNavLocation,
 } from '../../shared/navigationEngine';
 import type { LockScreenAppearance, SecurityStatus } from '../../shared/securityTypes';
-import type { TabItem, TabOperatingMode, WindowClosePreference } from '../../shared/tabTypes';
+import type { ClosedTabItem, TabItem, TabOperatingMode, WindowClosePreference } from '../../shared/tabTypes';
+import {
+  buildClosedTabSnapshot,
+  resolveStartupWorkspaceModule,
+  restoreClosedTabSnapshot,
+  scrubAllTabsSensitiveHistory,
+  syncTabsWithActiveLocation,
+} from '../../shared/tabNavigationEngine';
 import {
   consumeSkipRestoreLastViewOnce,
   executeWithStartupRetry,
@@ -199,6 +206,8 @@ export interface NavigateOptions {
 
 export interface UnsavedChangesGuard {
   id: string;
+  /** Optional owning tab ID so hidden background tabs do not falsely block navigation in other tabs */
+  tabId?: string | null;
   title?: string;
   message: string;
   /** Return false if the destination stays within the guarded item and should not trigger a prompt */
@@ -370,7 +379,7 @@ interface ProcuratorContextValue {
   registerBeforeLockHook: (fn: () => Promise<void> | void) => () => void;
   tabs: TabItem[];
   activeTabId: string;
-  recentlyClosedTabs: TabItem[];
+  recentlyClosedTabs: ClosedTabItem[];
   openNewTab: (moduleId?: ModuleId, opts?: NavigateOptions & { title?: string; pin?: boolean }) => string;
   closeTab: (tabId: string) => void;
   switchTab: (tabId: string) => void;
@@ -389,6 +398,12 @@ interface ProcuratorContextValue {
 }
 
 const ProcuratorContext = createContext<ProcuratorContextValue | null>(null);
+const TabScopeContext = createContext<string | null>(null);
+
+export const TabScopeProvider: React.FC<{ tabId: string; children: React.ReactNode }> = ({
+  tabId,
+  children,
+}) => <TabScopeContext.Provider value={tabId}>{children}</TabScopeContext.Provider>;
 
 export const MODULE_LABELS: Record<ModuleId, string> = {
   home: 'Home',
@@ -468,8 +483,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       lastActiveAt: Date.now(),
     },
   ]);
+  const tabsRef = useRef<TabItem[]>(tabs);
+  tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
-  const [recentlyClosedTabs, setRecentlyClosedTabs] = useState<TabItem[]>([]);
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const [recentlyClosedTabs, setRecentlyClosedTabs] = useState<ClosedTabItem[]>([]);
   const tabHistoriesRef = useRef<Map<string, NavHistoryState>>(new Map([['tab-1', createInitialNavState()]]));
 
   const [operatingMode, setOperatingMode] = useState<TabOperatingMode>('active-desktop');
@@ -562,6 +581,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const currentLocation = useMemo(() => getCurrentLocation(navHistory), [navHistory]);
   const activeModule = currentLocation.moduleId;
+  // Navigation history is canonical for the selected tab. Synchronize tab metadata
+  // for every route change, including Back/Forward, startup restore and lock scrubs.
+  useEffect(() => {
+    tabHistoriesRef.current.set(activeTabId, navHistory);
+    setTabs((prev) => syncTabsWithActiveLocation(prev, activeTabId, currentLocation, MODULE_LABELS));
+  }, [activeTabId, navHistory, currentLocation]);
   const activeEntityId = currentLocation.entityId ?? null;
   const canGoBack = canNavigateBack(navHistory);
   const canGoForward = canNavigateForward(navHistory);
@@ -749,21 +774,51 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
   }, []);
 
-  const registerUnsavedGuard = useCallback((guard: UnsavedChangesGuard) => {
-    unsavedGuardsRef.current.set(guard.id, guard);
-    return () => {
-      unsavedGuardsRef.current.delete(guard.id);
-    };
+  const syncTabsUnsavedFlags = useCallback(() => {
+    const dirtyTabs = new Set<string>();
+    for (const guard of unsavedGuardsRef.current.values()) {
+      if (guard.tabId) dirtyTabs.add(guard.tabId);
+    }
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((t) => {
+        const dirty = dirtyTabs.has(t.id);
+        if (Boolean(t.hasUnsavedChanges) === dirty) return t;
+        changed = true;
+        return { ...t, hasUnsavedChanges: dirty };
+      });
+      return changed ? next : prev;
+    });
   }, []);
 
-  const findBlockingGuard = useCallback((target: NavLocation | null): UnsavedChangesGuard | null => {
-    for (const guard of unsavedGuardsRef.current.values()) {
-      if (!guard.shouldBlock || guard.shouldBlock(target)) {
-        return guard;
+  const registerUnsavedGuard = useCallback(
+    (guard: UnsavedChangesGuard) => {
+      const storageKey = `${guard.tabId || 'global'}::${guard.id}`;
+      unsavedGuardsRef.current.set(storageKey, guard);
+      syncTabsUnsavedFlags();
+      return () => {
+        unsavedGuardsRef.current.delete(storageKey);
+        syncTabsUnsavedFlags();
+      };
+    },
+    [syncTabsUnsavedFlags]
+  );
+
+  const findBlockingGuard = useCallback(
+    (target: NavLocation | null, forTabId?: string | null): UnsavedChangesGuard | null => {
+      const targetTab = forTabId ?? activeTabIdRef.current;
+      for (const guard of unsavedGuardsRef.current.values()) {
+        if (guard.tabId && targetTab && guard.tabId !== targetTab) {
+          continue;
+        }
+        if (!guard.shouldBlock || guard.shouldBlock(target)) {
+          return guard;
+        }
       }
-    }
-    return null;
-  }, []);
+      return null;
+    },
+    []
+  );
 
   const resolvePendingNavConfirm = useCallback(
     async (action: 'save' | 'discard' | 'cancel') => {
@@ -820,6 +875,19 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setNavHistory((prev) => updateCurrentNavLocation(prev, { scrollTop }));
   }, []);
 
+  const scrubSensitiveAcrossAllTabs = useCallback(() => {
+    const scrubbedActive = scrubSensitiveNavHistory(navHistoryRef.current);
+    tabHistoriesRef.current.set(activeTabIdRef.current, scrubbedActive);
+    const { tabs: scrubbedTabs, histories: scrubbedHistories } = scrubAllTabsSensitiveHistory(
+      tabsRef.current,
+      tabHistoriesRef.current,
+      MODULE_LABELS
+    );
+    tabHistoriesRef.current = scrubbedHistories;
+    setTabs(scrubbedTabs);
+    setNavHistory(scrubbedHistories.get(activeTabIdRef.current) || scrubbedActive);
+  }, []);
+
   const clearProtectedWorkspaceState = useCallback(() => {
     setQuickAccess([]);
     setImportantLinks([]);
@@ -845,10 +913,10 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     lastMcpRevisionRef.current = null;
     // Revoke all temporary protected file object URLs immediately on workspace lock/clear
     revokeAllTrackedObjectUrls();
-    // Scrub any sensitive navigation entries (e.g., Safe Notes) on lock
-    setNavHistory((prev) => scrubSensitiveNavHistory(prev));
+    // Scrub any sensitive navigation entries (e.g., Safe Notes) across all tabs on lock
+    scrubSensitiveAcrossAllTabs();
     workspaceLoadedRef.current = false;
-  }, []);
+  }, [scrubSensitiveAcrossAllTabs]);
 
   const applySecurityUpdate = useCallback(
     (status: SecurityStatus, tokens?: { appToken?: string | null; vaultToken?: string | null }) => {
@@ -942,20 +1010,14 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (restoreRoute) {
       const skipRestoreOnce = consumeSkipRestoreLastViewOnce();
       const prefs = data.preferences || DEFAULT_PREFERENCES;
-      const initialMod: ModuleId = skipRestoreOnce
-        ? 'home'
-        : prefs.restoreLastWorkspace && prefs.lastVisitedRoute && prefs.lastVisitedRoute in MODULE_LABELS
-        ? (prefs.lastVisitedRoute as ModuleId)
-        : prefs.startupPage && prefs.startupPage in MODULE_LABELS
-        ? prefs.startupPage
-        : 'home';
-      setNavHistory(
-        createInitialNavState(
-          createLocation(initialMod, {
-            label: MODULE_LABELS[initialMod] || 'Home',
-          })
-        )
+      const initialMod = resolveStartupWorkspaceModule(prefs, MODULE_LABELS, skipRestoreOnce);
+      const initialHist = createInitialNavState(
+        createLocation(initialMod, {
+          label: MODULE_LABELS[initialMod] || 'Home',
+        })
       );
+      tabHistoriesRef.current.set(activeTabIdRef.current, initialHist);
+      setNavHistory(initialHist);
     }
   }, []);
 
@@ -1218,8 +1280,8 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     setInMemoryVaultToken(null);
     setVaultLocked(true);
     setVaultSessionEpoch((n) => n + 1);
-    // Remove Safe Notes entries from history immediately on vault lock
-    setNavHistory((prev) => scrubSensitiveNavHistory(prev));
+    // Remove Safe Notes entries from all tabs' histories immediately on vault lock
+    scrubSensitiveAcrossAllTabs();
     try {
       const res = await api.post<{ status: SecurityStatus }>('/api/security/vault/lock', {});
       applySecurityUpdate(res.status, { vaultToken: null });
@@ -1231,7 +1293,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     } catch {
       // ignore broadcast errors
     }
-  }, [applySecurityUpdate, flushBeforeLockHooks]);
+  }, [applySecurityUpdate, flushBeforeLockHooks, scrubSensitiveAcrossAllTabs]);
 
   const lockApp = useCallback(async () => {
     await flushBeforeLockHooks();
@@ -1316,7 +1378,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       } else if (kind === 'vault') {
         setVaultLocked(true);
         setVaultSessionEpoch((n) => n + 1);
-        setNavHistory((prev) => scrubSensitiveNavHistory(prev));
+        scrubSensitiveAcrossAllTabs();
       }
     });
 
@@ -1334,7 +1396,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           setInMemoryVaultToken(null);
           setVaultLocked(true);
           setVaultSessionEpoch((n) => n + 1);
-          setNavHistory((prev) => scrubSensitiveNavHistory(prev));
+          scrubSensitiveAcrossAllTabs();
         }
       };
 
@@ -1359,7 +1421,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
 
     return unsub;
-  }, [clearProtectedWorkspaceState]);
+  }, [clearProtectedWorkspaceState, scrubSensitiveAcrossAllTabs]);
 
   const refreshMcpRevision = useCallback(async () => {
     if (appLocked || safeMode || mcpRevisionInFlightRef.current) return;
@@ -1693,20 +1755,11 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       tabHistoriesRef.current.set(activeTabId, nextHist);
       return nextHist;
     });
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === activeTabId
-          ? {
-              ...t,
-              location: getCurrentLocation(navHistoryRef.current),
-              title: patch.label || t.title,
-            }
-          : t
-      )
-    );
+    // Committed history is synchronized to the selected tab by the effect above.
   }, [activeTabId]);
 
   const openNewTab = useCallback((moduleId: ModuleId = 'home', opts?: NavigateOptions & { title?: string; pin?: boolean }) => {
+    tabHistoriesRef.current.set(activeTabIdRef.current, navHistoryRef.current);
     const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const loc = createLocation(moduleId, {
       entityId: opts?.entityId ?? null,
@@ -1733,36 +1786,62 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const switchTab = useCallback((tabId: string) => {
-    if (tabId === activeTabId) return;
-    tabHistoriesRef.current.set(activeTabId, navHistoryRef.current);
-    const targetTab = tabs.find((t) => t.id === tabId);
+    const currentActiveId = activeTabIdRef.current;
+    if (tabId === currentActiveId) return;
+    tabHistoriesRef.current.set(currentActiveId, navHistoryRef.current);
+    const targetTab = tabsRef.current.find((t) => t.id === tabId);
     if (!targetTab) return;
     setActiveTabId(tabId);
     const hist = tabHistoriesRef.current.get(tabId) || createInitialNavState(targetTab.location);
     tabHistoriesRef.current.set(tabId, hist);
     setNavHistory(hist);
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, isSuspended: false, lastActiveAt: Date.now() } : t)));
-  }, [activeTabId, tabs]);
+  }, []);
 
-  const closeTab = useCallback((tabId: string) => {
-    if (tabs.length <= 1) return;
-    const idx = tabs.findIndex((t) => t.id === tabId);
+  const performCloseTab = useCallback((tabId: string) => {
+    const currentTabs = tabsRef.current;
+    if (currentTabs.length <= 1) return;
+    const idx = currentTabs.findIndex((t) => t.id === tabId);
     if (idx === -1) return;
-    const closingTab = tabs[idx];
-    const newTabs = tabs.filter((t) => t.id !== tabId);
+    const closingTab = currentTabs[idx];
+    const currentActiveId = activeTabIdRef.current;
+    if (tabId === currentActiveId) {
+      tabHistoriesRef.current.set(tabId, navHistoryRef.current);
+    }
+    const closingSnapshot = buildClosedTabSnapshot(closingTab, tabHistoriesRef.current.get(tabId));
+    const newTabs = currentTabs.filter((t) => t.id !== tabId);
     setTabs(newTabs);
-    setRecentlyClosedTabs((prev) => [closingTab, ...prev].slice(0, 20));
+    setRecentlyClosedTabs((prev) => [closingSnapshot, ...prev].slice(0, 20));
     tabHistoriesRef.current.delete(tabId);
 
-    if (tabId === activeTabId) {
+    if (tabId === currentActiveId) {
       const nextTab = newTabs[Math.max(0, idx - 1)];
       if (nextTab) {
         setActiveTabId(nextTab.id);
         const hist = tabHistoriesRef.current.get(nextTab.id) || createInitialNavState(nextTab.location);
+        tabHistoriesRef.current.set(nextTab.id, hist);
         setNavHistory(hist);
       }
     }
-  }, [tabs, activeTabId]);
+  }, []);
+
+  const closeTab = useCallback(
+    (tabId: string) => {
+      const currentTabs = tabsRef.current;
+      if (currentTabs.length <= 1) return;
+      if (!currentTabs.some((t) => t.id === tabId)) return;
+      const guard = findBlockingGuard(null, tabId);
+      if (guard) {
+        setPendingNavConfirm({
+          guard,
+          proceed: () => performCloseTab(tabId),
+        });
+        return;
+      }
+      performCloseTab(tabId);
+    },
+    [findBlockingGuard, performCloseTab]
+  );
 
   const reorderTabs = useCallback((fromIndex: number, toIndex: number) => {
     setTabs((prev) => {
@@ -1782,10 +1861,16 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const duplicateTab = useCallback((tabId: string) => {
-    const tab = tabs.find((t) => t.id === tabId);
+    const tab = tabsRef.current.find((t) => t.id === tabId);
     if (!tab) return;
-    openNewTab(tab.moduleId, { entityId: tab.location.entityId, label: tab.title, params: tab.location.params, title: `${tab.title} (Copy)` });
-  }, [tabs, openNewTab]);
+    openNewTab(tab.moduleId, {
+      entityId: tab.location.entityId,
+      label: tab.location.label || MODULE_LABELS[tab.moduleId],
+      params: tab.location.params,
+      filterState: tab.location.filterState,
+      title: `${tab.title} (Copy)`,
+    });
+  }, [openNewTab]);
 
   const renameTab = useCallback((tabId: string, title: string) => {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, title } : t)));
@@ -1795,38 +1880,90 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     if (recentlyClosedTabs.length === 0) return;
     const [lastClosed, ...rest] = recentlyClosedTabs;
     setRecentlyClosedTabs(rest);
+    tabHistoriesRef.current.set(activeTabIdRef.current, navHistoryRef.current);
     const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const restoredTab: TabItem = {
-      ...lastClosed,
-      id: tabId,
-      lastActiveAt: Date.now(),
-    };
-    tabHistoriesRef.current.set(tabId, tabHistoriesRef.current.get(lastClosed.id) || createInitialNavState(lastClosed.location));
+    const { tab: restoredTab, history: restoredHist } = restoreClosedTabSnapshot(lastClosed, tabId);
+    tabHistoriesRef.current.set(tabId, restoredHist);
     setTabs((prev) => [...prev, restoredTab]);
-    switchTab(tabId);
-  }, [recentlyClosedTabs, switchTab]);
+    setActiveTabId(tabId);
+    setNavHistory(restoredHist);
+  }, [recentlyClosedTabs]);
 
-  const closeOtherTabs = useCallback((tabId: string) => {
-    setTabs((prev) => prev.filter((t) => t.id === tabId || t.isPinned));
-    if (activeTabId !== tabId) {
-      switchTab(tabId);
-    }
-  }, [activeTabId, switchTab]);
+  const closeOtherTabs = useCallback(
+    (tabId: string) => {
+      const currentTabs = tabsRef.current;
+      const currentActiveId = activeTabIdRef.current;
+      tabHistoriesRef.current.set(currentActiveId, navHistoryRef.current);
+      const removed: TabItem[] = [];
+      let skippedDirtyCount = 0;
+      const kept = currentTabs.filter((t) => {
+        if (t.id === tabId || t.isPinned) return true;
+        if (findBlockingGuard(null, t.id)) {
+          skippedDirtyCount += 1;
+          return true;
+        }
+        removed.push(t);
+        return false;
+      });
+      if (removed.length > 0) {
+        const snapshots = removed
+          .slice()
+          .reverse()
+          .map((r) => buildClosedTabSnapshot(r, tabHistoriesRef.current.get(r.id)));
+        setRecentlyClosedTabs((prev) => [...snapshots, ...prev].slice(0, 20));
+        for (const r of removed) {
+          tabHistoriesRef.current.delete(r.id);
+        }
+        setTabs(kept);
+      }
+      if (skippedDirtyCount > 0) {
+        toast(`Kept ${skippedDirtyCount} tab${skippedDirtyCount === 1 ? '' : 's'} with unsaved changes open`, 'info');
+      }
+      if (currentActiveId !== tabId) {
+        switchTab(tabId);
+      }
+    },
+    [findBlockingGuard, switchTab, toast]
+  );
 
-  const closeTabsToRight = useCallback((tabId: string) => {
-    const idx = tabs.findIndex((t) => t.id === tabId);
-    if (idx === -1) return;
-    const kept = tabs.slice(0, idx + 1);
-    const removed = tabs.slice(idx + 1);
-    setTabs(kept);
-    setRecentlyClosedTabs((prev) => [...removed.reverse(), ...prev].slice(0, 20));
-    for (const r of removed) {
-      tabHistoriesRef.current.delete(r.id);
-    }
-    if (!kept.some((t) => t.id === activeTabId)) {
-      switchTab(tabId);
-    }
-  }, [tabs, activeTabId, switchTab]);
+  const closeTabsToRight = useCallback(
+    (tabId: string) => {
+      const currentTabs = tabsRef.current;
+      const idx = currentTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const currentActiveId = activeTabIdRef.current;
+      tabHistoriesRef.current.set(currentActiveId, navHistoryRef.current);
+      const removed: TabItem[] = [];
+      let skippedDirtyCount = 0;
+      const kept = currentTabs.filter((t, i) => {
+        if (i <= idx || t.isPinned) return true;
+        if (findBlockingGuard(null, t.id)) {
+          skippedDirtyCount += 1;
+          return true;
+        }
+        removed.push(t);
+        return false;
+      });
+      if (removed.length > 0) {
+        const snapshots = removed
+          .slice()
+          .reverse()
+          .map((r) => buildClosedTabSnapshot(r, tabHistoriesRef.current.get(r.id)));
+        setRecentlyClosedTabs((prev) => [...snapshots, ...prev].slice(0, 20));
+        for (const r of removed) {
+          tabHistoriesRef.current.delete(r.id);
+        }
+        setTabs(kept);
+      }
+      if (skippedDirtyCount > 0) {
+        toast(`Kept ${skippedDirtyCount} tab${skippedDirtyCount === 1 ? '' : 's'} with unsaved changes open`, 'info');
+      }
+      if (!kept.some((t) => t.id === currentActiveId)) {
+        switchTab(tabId);
+      }
+    },
+    [findBlockingGuard, switchTab, toast]
+  );
 
   const navigate = useCallback(
     (moduleId: ModuleId, opts?: NavigateOptions) => {
@@ -1871,7 +2008,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       };
 
       if (!opts?.force && current.key !== nextLoc.key) {
-        const guard = findBlockingGuard(nextLoc);
+        const guard = findBlockingGuard(nextLoc, activeTabId);
         if (guard) {
           setPendingNavConfirm({ guard, proceed: execute });
           return;
@@ -1880,7 +2017,7 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
       execute();
     },
-    [captureCurrentScroll, findBlockingGuard, restoreScrollPosition, trackVisit]
+    [activeTabId, captureCurrentScroll, findBlockingGuard, restoreScrollPosition, trackVisit]
   );
 
   const runOfflineNotificationLifecycleSync = useCallback(async () => {
@@ -1994,7 +2131,9 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const scrollTop = mainScrollContainerRef.current?.scrollTop ?? 0;
       setNavHistory((prev) => {
         const withScroll = updateCurrentNavLocation(prev, { scrollTop });
-        return navigateBackState(withScroll);
+        const nextHist = navigateBackState(withScroll);
+        tabHistoriesRef.current.set(activeTabId, nextHist);
+        return nextHist;
       });
       restoreScrollPosition(target?.scrollTop);
       if (fromSearch) {
@@ -2005,13 +2144,13 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
-    const guard = findBlockingGuard(target || null);
+    const guard = findBlockingGuard(target || null, activeTabId);
     if (guard) {
       setPendingNavConfirm({ guard, proceed: execute });
       return;
     }
     execute();
-  }, [findBlockingGuard, restoreScrollPosition, trackVisit]);
+  }, [activeTabId, findBlockingGuard, restoreScrollPosition, trackVisit]);
 
   const goForward = useCallback(() => {
     const state = navHistoryRef.current;
@@ -2022,7 +2161,9 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const scrollTop = mainScrollContainerRef.current?.scrollTop ?? 0;
       setNavHistory((prev) => {
         const withScroll = updateCurrentNavLocation(prev, { scrollTop });
-        return navigateForwardState(withScroll);
+        const nextHist = navigateForwardState(withScroll);
+        tabHistoriesRef.current.set(activeTabId, nextHist);
+        return nextHist;
       });
       restoreScrollPosition(target?.scrollTop);
       if (target && !target.sensitive && target.moduleId !== 'home') {
@@ -2030,13 +2171,13 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     };
 
-    const guard = findBlockingGuard(target || null);
+    const guard = findBlockingGuard(target || null, activeTabId);
     if (guard) {
       setPendingNavConfirm({ guard, proceed: execute });
       return;
     }
     execute();
-  }, [findBlockingGuard, restoreScrollPosition, trackVisit]);
+  }, [activeTabId, findBlockingGuard, restoreScrollPosition, trackVisit]);
 
   const goUp = useCallback(() => {
     const current = getCurrentLocation(navHistoryRef.current);
@@ -2677,6 +2818,12 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     goUp,
     undoHistoryById,
     redoHistoryById,
+    tabs,
+    activeTabId,
+    openNewTab,
+    reopenClosedTab,
+    closeTab,
+    switchTab,
     searchOpen,
     advancedSearchOpen,
     quickCreateOpen,
@@ -2855,6 +3002,25 @@ export const ProcuratorProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
 export function useProcurator(): ProcuratorContextValue {
   const ctx = useContext(ProcuratorContext);
-  if (!ctx) throw new Error('useProcurator must be used inside ProcuratorProvider');
-  return ctx;
+  const scopeTabId = useContext(TabScopeContext);
+  const baseRegisterUnsavedGuard = ctx?.registerUnsavedGuard;
+
+  const scopedRegisterUnsavedGuard = useCallback(
+    (guard: UnsavedChangesGuard) => {
+      if (!baseRegisterUnsavedGuard) return () => {};
+      return baseRegisterUnsavedGuard(
+        scopeTabId && guard.tabId === undefined ? { ...guard, tabId: scopeTabId } : guard
+      );
+    },
+    [baseRegisterUnsavedGuard, scopeTabId]
+  );
+
+  const scopedCtx = useMemo(() => {
+    if (!ctx) return null;
+    if (!scopeTabId) return ctx;
+    return { ...ctx, registerUnsavedGuard: scopedRegisterUnsavedGuard };
+  }, [ctx, scopeTabId, scopedRegisterUnsavedGuard]);
+
+  if (!scopedCtx) throw new Error('useProcurator must be used inside ProcuratorProvider');
+  return scopedCtx;
 }

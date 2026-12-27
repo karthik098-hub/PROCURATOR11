@@ -425,6 +425,8 @@ async function main() {
     const jsFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
     const tinyIconChunksUnder1KB = jsFiles.filter(
       (f) =>
+        // React's JSX helper and our custom Bloc SVG are shared separately from Lucide.
+        !/^(?:jsx-runtime|BlocIcon)-[\w-]+\.js$/.test(f) &&
         !f.startsWith('__vite-') &&
         !f.startsWith('rolldown-runtime') &&
         fs.statSync(path.join(assetsDir, f)).size < 1024
